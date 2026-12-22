@@ -116,6 +116,11 @@ class LiveTools:
         return {**order, "customer_confirmed": self.confirmed}
 
     @property
+    def refund_due(self):
+        """The database says eligible, the customer confirmed, and no refund has been issued."""
+        return self.confirmed and not self.issued and bool(self.order) and self.order["status"] == "eligible"
+
+    @property
     def decision(self):
         status = self.order["status"] if self.order else None
         if self.issued:
@@ -178,17 +183,24 @@ class Conversation:
 
     async def resolve(self, client, text, tools):
         """Bounded tool loop. Returns the model's final words."""
-        messages, reminded = [{"role": "user", "content": text}], False
+        messages, mentioned = [{"role": "user", "content": text}], re.search(r"\bT\d{3,6}\b", text.upper())
+        nudged = False
         for _ in range(MAX_STEPS):
             message = await self.call(client, messages)
             calls = message.get("tool_calls") or []
-            messages.append({"role": "assistant", "content": message.get("content"), **({"tool_calls": calls} if calls else {})})
             if not calls:
-                if self.steps or reminded:
+                if tools.refund_due and not nudged:
+                    # Small models sometimes describe the refund call instead of making it. Ask once more.
+                    nudged = True
+                    messages += [{"role": "assistant", "content": message.get("content") or ""},
+                                 {"role": "user", "content": "Yes, I confirm. Use the create_refund tool now."}]
+                    continue
+                if self.steps or not mentioned:
                     return (message.get("content") or "").strip()
-                reminded = True
-                messages.append({"role": "user", "content": "Use the get_order tool with my order ID before you answer."})
-                continue
+                # Small models sometimes answer without looking. The lookup is read-only, so the app runs it for them.
+                calls = [{"id": "app-lookup", "type": "function", "function": {
+                    "name": "get_order", "arguments": json.dumps({"order_id": mentioned[0]})}}]
+            messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
             for call in calls:
                 name, result = call["function"]["name"], {"status": "error", "reason": "Unknown tool or invalid order_id."}
                 order_id = None
@@ -198,7 +210,8 @@ class Conversation:
                         result = tools.run(name, order_id)
                 except (ValueError, KeyError, TypeError):
                     pass
-                self.steps.append({"name": name, "order_id": order_id, "result": result["status"]})
+                self.steps.append({"name": name, "order_id": order_id, "result": result["status"],
+                                   "by": "app" if call["id"] == "app-lookup" else "model"})
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
         return ""
 

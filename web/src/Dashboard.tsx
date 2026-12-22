@@ -78,8 +78,9 @@ export function Dashboard({ data, hours }: { data: Overview; hours: number }) {
     ['Requests', integer(data.requests)], ['Total spend', currency(data.spend_inr)],
     ['p50 latency', data.requests ? elapsed(data.p50_ms) : '—'],
     ['p95 latency', data.requests ? elapsed(data.p95_ms) : '—'],
+    ['Gateway overhead p95', elapsed(data.overhead_p95_ms)],
     ['Error rate', data.requests ? percent(data.error_rate) : '—'],
-    ['Cache hit rate', data.requests ? percent(data.cache_hit_rate) : '—'],
+    ['Cache hit rate', percent(data.cache_hit_rate)],
     ['Fallbacks', integer(data.fallbacks)]
   ]
   return <>

@@ -57,7 +57,7 @@ export function useData<T>(url: string, interval = 0) {
 export const refreshAll = () => window.dispatchEvent(new Event('tomato:refresh'))
 export const errorOf = (error: unknown) => error instanceof Error ? error.message : 'Request failed'
 export const integer = (value: number) => value?.toLocaleString('en-IN') ?? '—'
-export const currency = (value: number) => {
+export const currency = (value: number | null) => {
   if (value == null) return '—'
   if (value > 0 && value < 0.000001) return '<₹0.000001'
   const maximumFractionDigits = value && value < 0.01 ? 6 : value < 1 ? 4 : 2
@@ -65,7 +65,7 @@ export const currency = (value: number) => {
 }
 export const elapsed = (ms: number | null) => ms == null ? '—'
   : ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : integer(Math.round(ms)) + ' ms'
-export const percent = (n: number) => n == null ? '—' : Number((100 * n).toFixed(1)) + '%'
+export const percent = (n: number | null) => n == null ? '—' : Number((100 * n).toFixed(1)) + '%'
 export const clock = (date: Date) => date.toLocaleTimeString('en-GB', { hour12: false })
 export const stamp = (seconds: number) => new Date(seconds * 1000).toLocaleString('en-GB', {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
 export const pretty = (s: string) => (s || '').replaceAll('_', ' ')

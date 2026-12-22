@@ -87,9 +87,17 @@ def test_a_misbehaving_model_cannot_move_money(monkeypatch, order, confirmed, de
         assert result["reply"] == result["outcome"]  # the false claim is replaced
 
 
+def test_app_looks_up_the_order_when_the_model_does_not(monkeypatch):
+    replies = iter([say("getOrder with order ID T101."), call("create_refund", "T101"), say("Refund issued.")])
+    scripted(monkeypatch, lambda *_: next(replies))
+    result = ask(order_id="T101", confirmed=True)
+    assert result["decision"] == "refunded" and [t["by"] for t in result["tools"]] == ["app", "model"]
+
+
 def test_model_that_never_uses_tools_ends_in_review(monkeypatch):
-    seen = scripted(monkeypatch, lambda *_: say("getOrder with order ID T101."))
-    assert ask(order_id="T101", confirmed=True)["decision"] == "review" and len(seen) == 2
+    seen = scripted(monkeypatch, lambda *_: say("I can help."))
+    assert ask(order_id="T101", confirmed=True)["decision"] == "review" and len(seen) == 3  # lookup, nudge, stop
+    assert ask(message="I want a refund")["decision"] == "review" and len(seen) == 4  # no order to look up
 
 
 def test_loop_is_bounded(monkeypatch):

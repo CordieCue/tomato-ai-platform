@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity, Bot, ChevronRight, FileCode2, FlaskConical, House, KeyRound, Layers,
-  LogOut, Menu, RefreshCw, ShieldCheck, Users, X
+  LogOut, Menu, RefreshCw, ShieldCheck, Split, Users, X
 } from 'lucide-react'
 import { api, clock, refreshAll, sessionKey, useData } from './api'
 import type { Overview } from './types'
@@ -12,7 +12,7 @@ import { Traces } from './Traces'
 import { Teams } from './Teams'
 import { Prompts, Evaluations } from './Prompts'
 import { Agent } from './Agent'
-import '@fontsource-variable/inter/latin.css'
+import { Experiments } from './Experiments'
 import './style.css'
 
 const menu = [
@@ -21,6 +21,7 @@ const menu = [
   { id: 'teams', label: 'Teams & keys', glyph: Users, group: 'Manage' },
   { id: 'prompts', label: 'Prompt registry', glyph: FileCode2 },
   { id: 'evals', label: 'Evaluations', glyph: FlaskConical },
+  { id: 'experiments', label: 'Experiments', glyph: Split },
   { id: 'agent', label: 'Refund agent', glyph: Bot, group: 'Playground' }
 ]
 function Brand() {
@@ -106,6 +107,7 @@ function Console({ signOut }: { signOut: () => void }) {
           {current.id === 'teams' && <Teams />}
           {current.id === 'prompts' && <Prompts />}
           {current.id === 'evals' && <Evaluations />}
+          {current.id === 'experiments' && <Experiments />}
           {current.id === 'agent' && <Agent providers={data.providers} />}
         </>}
       </main>

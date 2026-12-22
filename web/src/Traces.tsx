@@ -11,13 +11,16 @@ function TraceDetail({ trace: t, close }: { trace: Trace; close: () => void }) {
     ['Latency', elapsed(t.latency_ms)], ['First token', elapsed(t.ttft_ms)],
     ['Input tokens', integer(t.input_tokens)], ['Output tokens', integer(t.output_tokens)],
     ['Cost', currency(t.cost_inr)], ['Cache', t.cache],
-    ['Fallback', t.fallback ? 'Yes' : 'No'], ['Redactions', integer(t.redactions)]
+    ['Fallback', t.fallback ? 'Yes' : 'No'], ['Redactions', integer(t.redactions)],
+    ['Gateway overhead', elapsed(t.overhead_ms)], ['Cache similarity', t.similarity == null ? '' : t.similarity.toFixed(3)],
+    ['Experiment group', t.variant || '']
   ]
   return <Dialog title="Request details" close={close}>
     <div className="spread"><code>{t.id}</code><CopyButton value={t.id} label="Copy ID" /></div>
     <div className="actions"><Status code={t.status} />{t.error && <span>{t.error}</span>}</div>
     <dl className="details">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || '—'}</dd></div>)}</dl>
     {t.run_id && <a href={'#traces?run_id=' + encode(t.run_id)} onClick={close}>View related requests</a>}
+    {t.preview && <><h3>Redacted preview</h3><pre className="template">{t.preview}</pre></>}
     <h3>Provider attempts</h3>
     {!t.attempts.length ? <p>No upstream calls.</p> : <ol className="attempts">{t.attempts.map((a, i) =>
       <li key={i}><div className="spread"><strong>{a.provider}</strong><span>{elapsed(a.latency_ms)}</span></div>
