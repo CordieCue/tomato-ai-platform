@@ -1,7 +1,7 @@
 """Measure gateway overhead with concurrent streams against a paced fake provider.
 
-The fake provider waits 200 ms, then sends 40 tokens 20 ms apart. Everything runs in its own process with a
-private Redis and database, so the result is the cost of the gateway and not of a model.
+The fake provider waits 200 ms, then sends tokens for 0.8 s, one every --gap seconds. Callers, provider and gateway
+run in separate processes with a private Redis and database, so the result is the cost of the gateway, not of a model.
 
     python scripts/loadtest.py --streams 50 --requests 1000 --workers 2
 """
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -25,7 +26,8 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-FIRST_TOKEN, GAP, TOKENS = 0.2, 0.02, 40
+FIRST_TOKEN, GAP = 0.2, float(os.getenv("LOAD_GAP_S", "0.02"))
+TOKENS = round(0.8 / GAP)
 TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
 
 
@@ -87,14 +89,22 @@ async def drive(url, key, streams, requests, extra, prompts=()):
             await asyncio.sleep(offset * (FIRST_TOKEN + GAP * TOKENS) / streams)  # spread the first wave
             for n in left:
                 text = prompts[n % len(prompts)] if prompts else f"Summarise ticket {uuid.uuid4().hex[:12]} about a late delivery"
-                results.append(await one(client, url, key, {
+                body = {
                     "model": "paced-a", "stream": True, "temperature": 0, "max_tokens": 64,
-                    "messages": [{"role": "user", "content": text}], **extra}))
+                    "messages": [{"role": "user", "content": text}], **extra}
+                try:
+                    results.append(await one(client, url, key, body))
+                except httpx.HTTPError as exc:
+                    results.append({"ok": False, "first": None, "total": 0, "overhead": None, "error": type(exc).__name__})
                 if results[-1]["total"] < 1000 * FIRST_TOKEN:
                     await asyncio.sleep(1)  # keep the same request rate when the cache answers instantly
         started = time.perf_counter()
         await asyncio.gather(*(caller(i) for i in range(streams)))
     return results, time.perf_counter() - started
+
+
+def client_process(arguments):
+    return asyncio.run(drive(*arguments))
 
 
 def report(name, results, seconds, baseline=None):
@@ -116,7 +126,10 @@ def main():
     parser.add_argument("--streams", type=int, default=50)
     parser.add_argument("--requests", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--gap", type=float, default=GAP, help="seconds between tokens")
     args = parser.parse_args()
+    if args.gap != GAP:  # the fake provider is another process, so pass the pace through the environment
+        os.execve(sys.executable, [sys.executable, *sys.argv], os.environ | {"LOAD_GAP_S": str(args.gap)})
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so the finally block stops the children
     folder = Path(tempfile.mkdtemp(prefix="tomato-load-"))
     redis_port, fake_port, port = free_port(), free_port(), free_port()
@@ -132,10 +145,11 @@ def main():
     web = [sys.executable, "-m", "uvicorn", "--no-access-log", "--log-level", "warning"]
     commands = [
         [redis, "--port", str(redis_port), "--save", "", "--appendonly", "no", "--dir", str(folder)],
-        [*web, "--app-dir", str(ROOT / "scripts"), "loadtest:fake_provider", "--port", str(fake_port), "--lifespan", "off"],
+        [*web, "--app-dir", str(ROOT / "scripts"), "loadtest:fake_provider", "--port", str(fake_port), "--lifespan", "off",
+         "--workers", str(max(1, args.streams // 100))],
         [*web, "tomato.gateway:app", "--port", str(port), "--workers", str(args.workers)],
     ]
-    processes = []
+    processes, clients = [], ProcessPoolExecutor(max(1, args.streams // 50))
     try:
         for command in commands:
             processes.append(subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL))
@@ -154,7 +168,11 @@ def main():
             key = db.create_team(sql, TeamSpec(name="Load", rpm=1_000_000, budget_inr=1e6, token_budget=10**9))[1]
 
         def run(target, amount, extra=None, prompts=()):
-            return asyncio.run(drive(f"http://127.0.0.1:{target}", key, args.streams, amount, extra or {}, prompts))
+            # One Python client can pace about 50 streams accurately, so larger runs use more client processes.
+            share = max(1, args.streams // 50)
+            jobs = [(f"http://127.0.0.1:{target}", key, args.streams // share, -(-amount // share), extra or {}, prompts)] * share
+            parts = list(clients.map(client_process, jobs))
+            return [r for results, _ in parts for r in results], max(seconds for _, seconds in parts)
         run(port, args.streams * 2)  # warm connections, threads and the encoder
         print(f"{args.streams} concurrent streams, {args.workers} gateway worker(s), {os.cpu_count()} CPUs")
         direct = report("direct to provider", *run(fake_port, args.requests))
@@ -169,6 +187,7 @@ def main():
         print("ledger", [tuple(r) for r in rows])
         sys.exit(bool(worst["failed"]))
     finally:
+        clients.shutdown(cancel_futures=True)
         for process in reversed(processes):
             process.terminate()
         for process in processes:
