@@ -27,7 +27,6 @@ Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 **Check a running platform:**
 
 ```bash
-set -a; . ./.env; set +a
 python scripts/acceptance.py    # end-to-end checks against the running models
 python -m pytest                # 131 tests, about a minute
 ```
