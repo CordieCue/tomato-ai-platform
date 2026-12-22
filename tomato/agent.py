@@ -1,7 +1,12 @@
-"""A bounded refund agent. Only the gateway knows how to reach model providers."""
+"""Tomato's refund agent. A separate service whose only route to a model is the gateway.
+
+The model chooses which tool to call. The tools decide what is allowed: ownership, eligibility, amount,
+confirmation and idempotency are all rechecked in the database, so a wrong or manipulated model cannot move money.
+"""
 import hmac
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager, closing
@@ -15,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from . import db, prompts
 
 CUSTOMER = "demo-shopper"
+MAX_STEPS = 6
 ORDERS = (
     ("T101", CUSTOMER, "Paneer rice bowl", 34900, "eligible", "Restaurant cancelled before dispatch."),
     ("T102", CUSTOMER, "Masala dosa", 15900, "ineligible", "Delivered more than 48 hours ago."),
@@ -22,20 +28,19 @@ ORDERS = (
     ("T104", CUSTOMER, "Vegetable biryani", 26550, "eligible", "Duplicate payment verified."),
     ("T999", "another-shopper", "Samosa", 4500, "eligible", "Duplicate payment verified."),
 )
-LOOKUP = {
-    "type": "function",
-    "function": {
-        "name": "get_order",
-        "description": "Look up the selected Tomato order and its refund eligibility.",
-        "parameters": {
-            "type": "object",
-            "properties": {"order_id": {"type": "string", "description": "Selected order ID"}},
-            "required": ["order_id"],
-            "additionalProperties": False,
-        },
-    },
-}
-ACTIONS = {"REFUND", "DENY", "ASK", "DUPLICATE", "REVIEW"}
+
+
+def tool(name, description, **extra):
+    properties = {"order_id": {"type": "string", "description": "Order ID such as T101"}, **extra}
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}}
+
+
+TOOLS = [
+    tool("get_order", "Look up an order. Always call this first."),
+    tool("create_refund", "Refund an order. Only when status is eligible and customer_confirmed is true."),
+    tool("escalate", "Hand the case to a human when the order is not found or the case is unclear.", reason={"type": "string"}),
+]
 
 
 def init():
@@ -59,15 +64,15 @@ def get_order(sql, order_id):
     row = sql.execute(
         """SELECT o.order_id, o.item, o.paise, o.status, o.reason, r.receipt
            FROM mock_orders o LEFT JOIN mock_refunds r USING(order_id)
-           WHERE o.order_id=? AND o.customer=?""",
-        (order_id, CUSTOMER),
-    ).fetchone()
+           WHERE o.order_id=? AND o.customer=?""", (order_id, CUSTOMER)).fetchone()
     if row is None:
         return {"order_id": order_id, "status": "not_found", "amount_inr": 0}
     order = dict(row)
     order["amount_inr"] = order.pop("paise") / 100
     if row["receipt"]:
         order.update(status="refunded", reason="This payment was already refunded.")
+    else:
+        del order["receipt"]
     return order
 
 
@@ -84,20 +89,42 @@ def create_refund(order_id: str, confirmed: bool):
             receipt = "RF-" + uuid.uuid4().hex[:16]
             sql.execute(
                 """INSERT INTO mock_refunds SELECT order_id,?,paise FROM mock_orders
-                   WHERE order_id=? AND customer=? AND status='eligible'""",
-                (receipt, order_id, CUSTOMER),
-            )
+                   WHERE order_id=? AND customer=? AND status='eligible'""", (receipt, order_id, CUSTOMER))
             order.update(status="refunded", receipt=receipt, reason="Refund issued.")
         return order
 
 
-class RefundRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    order_id: str = Field(pattern=r"^T[0-9]{3,6}$")
-    confirmed: StrictBool = False
-    model: str = Field(default="auto", min_length=1, max_length=128)
-    message: str = Field(default="Please resolve my refund request.", max_length=1000)
-    fail_provider: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+class LiveTools:
+    """Runs tool calls for one signed-in customer. `confirmed` comes from the app, never from the model."""
+
+    def __init__(self, confirmed):
+        self.confirmed, self.order, self.issued, self.escalated = confirmed, None, False, False
+
+    def run(self, name, order_id):
+        if name == "escalate":
+            self.escalated = True
+            return {"order_id": order_id, "status": "escalated"}
+        if name == "create_refund":
+            order = create_refund(order_id, self.confirmed)
+            if order["status"] == "refunded":
+                self.issued, self.order = True, order
+        else:
+            with closing(db.connect()) as sql:
+                order = get_order(sql, order_id)
+        if not self.issued:
+            self.order = order
+        return {**order, "customer_confirmed": self.confirmed}
+
+    @property
+    def decision(self):
+        status = self.order["status"] if self.order else None
+        if self.issued:
+            return "refunded"
+        if status in ("refunded", "already_refunded"):
+            return "already_refunded"
+        if status == "eligible" and not self.confirmed:
+            return "confirmation_required"
+        return status if status in ("ineligible", "not_found", "confirmation_required") else "review"
 
 
 def gateway_url(endpoint: str):
@@ -110,30 +137,28 @@ def auth_headers():
 
 @dataclass
 class Conversation:
-    model: str
-    version: int
+    """One run ID across every model call. The prompt version is pinned after the first reply."""
+    model: str = "auto"
+    version: int | None = None
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     evaluation: bool = False
     fail_provider: str | None = None
     trace_ids: list[str] = field(default_factory=list)
     cost: Decimal = Decimal(0)
     provider: str | None = None
+    steps: list[dict] = field(default_factory=list)
 
-    async def call(self, client, messages, *, lookup=False):
-        headers = {
-            **auth_headers(),
-            "X-Tomato-Run-Id": self.run_id,
-            "X-Tomato-Prompt": f"refund:v{self.version}",
-            "X-Tomato-Route": "refund",
-        }
+    async def call(self, client, messages):
+        headers = {**auth_headers(), "X-Tomato-Run-Id": self.run_id, "X-Tomato-Route": "refund"}
         if self.evaluation:
             headers["X-Tomato-Internal"] = db.internal_token()
         if self.fail_provider:
             headers["X-Tomato-Chaos"] = "fail-provider=" + self.fail_provider
-        body = {"model": self.model, "messages": messages, "temperature": 0,
-                "max_tokens": 128 if lookup else 32}
-        if lookup:
-            body["tools"] = [LOOKUP]
+        prompt = {"name": "refund", "variables": prompts.REFUND_VARIABLES}
+        if self.version:
+            prompt["version"] = self.version
+        body = {"model": self.model, "messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": 200,
+                "tomato": {"prompt": prompt}}
         try:
             response = await client.post(gateway_url("chat/completions"), headers=headers, json=body)
         except httpx.HTTPError as exc:
@@ -141,68 +166,68 @@ class Conversation:
         if trace_id := response.headers.get("x-request-id"):
             self.trace_ids.append(trace_id)
         self.cost += Decimal(response.headers.get("x-tomato-cost-inr", "0"))
-        self.provider = response.headers.get("x-tomato-provider")
         if response.status_code != 200:
             raise HTTPException(response.status_code, f"Gateway returned HTTP {response.status_code}.")
+        self.provider = response.headers.get("x-tomato-provider")
+        if ":v" in response.headers.get("x-tomato-prompt", ""):
+            self.version = int(response.headers["x-tomato-prompt"].rsplit(":v", 1)[1])
         try:
             return response.json()["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise HTTPException(502, "Gateway returned an invalid chat completion.") from exc
 
-
-def user_message(order_id, message):
-    return {"role": "user", "content": f"{message}\nCall get_order for {order_id} now."}
-
-
-def lookup_message(order_id: str):
-    return {"id": "order_lookup", "type": "function", "function": {
-        "name": "get_order", "arguments": json.dumps({"order_id": order_id}),
-    }}
-
-
-def decision_messages(system, user, call, order, confirmed):
-    facts = {"order_id": order["order_id"], "status": order["status"], "confirmed": confirmed,
-             "amount_inr": order["amount_inr"]}
-    return [
-        {"role": "system", "content": system},
-        user,
-        {"role": "assistant", "content": None, "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(facts)},
-    ]
-
-
-def parse_action(message):
-    content = message.get("content")
-    text = content.strip().upper().rstrip(".") if isinstance(content, str) else ""
-    return text if text in ACTIONS and not message.get("tool_calls") else "INVALID"
-
-
-def checked_lookup(message, order_id):
-    calls = message.get("tool_calls") or []
-    if len(calls) != 1:
-        return None
-    try:
-        call = calls[0]
-        if not call["id"] or call["type"] != "function" or call["function"]["name"] != "get_order":
-            return None
-        args = json.loads(call["function"]["arguments"])
-        if args not in ({}, {"order_id": order_id}):
-            return None
-        return call
-    except (ValueError, TypeError, KeyError):
-        return None
+    async def resolve(self, client, text, tools):
+        """Bounded tool loop. Returns the model's final words."""
+        messages, reminded = [{"role": "user", "content": text}], False
+        for _ in range(MAX_STEPS):
+            message = await self.call(client, messages)
+            calls = message.get("tool_calls") or []
+            messages.append({"role": "assistant", "content": message.get("content"), **({"tool_calls": calls} if calls else {})})
+            if not calls:
+                if self.steps or reminded:
+                    return (message.get("content") or "").strip()
+                reminded = True
+                messages.append({"role": "user", "content": "Use the get_order tool with my order ID before you answer."})
+                continue
+            for call in calls:
+                name, result = call["function"]["name"], {"status": "error", "reason": "Unknown tool or invalid order_id."}
+                order_id = None
+                try:
+                    order_id = str(json.loads(call["function"]["arguments"])["order_id"]).strip().upper()
+                    if name in ("get_order", "create_refund", "escalate") and re.fullmatch(r"T\d{3,6}", order_id):
+                        result = tools.run(name, order_id)
+                except (ValueError, KeyError, TypeError):
+                    pass
+                self.steps.append({"name": name, "order_id": order_id, "result": result["status"]})
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)})
+        return ""
 
 
-def receipt_text(decision, order):
-    amount = f"₹{order['amount_inr']:,.2f}"
+def verified_outcome(decision, order):
+    """Built from committed state. This is the line a customer can rely on."""
+    order = order or {}
+    amount = f"₹{order.get('amount_inr', 0):,.2f}"
     return {
-        "refunded": f"Refunded {amount} for {order['order_id']}. Receipt {order.get('receipt')}.",
+        "refunded": f"Refunded {amount} for {order.get('order_id')}. Receipt {order.get('receipt')}.",
         "already_refunded": f"Already refunded {amount}. Receipt {order.get('receipt')}.",
         "ineligible": f"Refund unavailable. {order.get('reason')}",
-        "confirmation_required": f"Confirm the {amount} refund for {order['order_id']} to continue.",
+        "confirmation_required": f"Confirm the {amount} refund for {order.get('order_id')} to continue.",
         "not_found": "This order could not be found on your account.",
         "review": "This request needs support review. No refund was issued.",
     }[decision]
+
+
+CLAIMS_REFUND = re.compile(
+    r"refund(ed)?\b[^.]*\b(processed|issued|completed|approved|successful)|\b(have|has been|been) refunded", re.I)
+
+
+class RefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(default="Please refund this order.", min_length=1, max_length=1000)
+    order_id: str | None = Field(default=None, pattern=r"^T[0-9]{3,6}$")
+    confirmed: StrictBool = False
+    model: str = Field(default="auto", min_length=1, max_length=128)
+    fail_provider: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 @asynccontextmanager
@@ -223,8 +248,7 @@ app = FastAPI(title="Tomato refund agent", lifespan=lifespan, dependencies=[Depe
 def orders():
     with closing(db.connect()) as sql:
         return {"orders": [get_order(sql, row[0]) for row in sql.execute(
-            "SELECT order_id FROM mock_orders WHERE customer=? ORDER BY order_id", (CUSTOMER,)
-        )]}
+            "SELECT order_id FROM mock_orders WHERE customer=? ORDER BY order_id", (CUSTOMER,)).fetchall()]}
 
 
 @app.post("/api/agent/reset")
@@ -237,45 +261,20 @@ def reset():
 @app.post("/api/agent/refund")
 async def refund(body: RefundRequest):
     started = time.monotonic()
-    prompt = prompts.resolve("refund", {"order_id": body.order_id})
-    run = Conversation(body.model, prompt["version"], fail_provider=body.fail_provider)
-    user = user_message(body.order_id, body.message)
-    messages = [{"role": "system", "content": prompt["text"]}, user]
-    tools = []
-    action = "INVALID"
-    decision = "review"
-    order = {"order_id": body.order_id, "amount_inr": 0}
+    run, tools = Conversation(body.model, fail_provider=body.fail_provider), LiveTools(body.confirmed)
+    text = body.message
+    if body.order_id and body.order_id not in text.upper():
+        text += f" Order {body.order_id}."
     async with httpx.AsyncClient(timeout=210, trust_env=False) as client:
-        message = await run.call(client, messages, lookup=True)
-        call = checked_lookup(message, body.order_id)
-        if call:
-            with closing(db.connect()) as sql:
-                order = get_order(sql, body.order_id)
-            tools.append({"name": "get_order", "result": order["status"]})
-            context = decision_messages(prompt["text"], user, call, order, body.confirmed)
-            action = parse_action(await run.call(client, context))
-            if order["status"] == "refunded":
-                decision = "already_refunded"
-            elif order["status"] != "eligible":
-                decision = order["status"]
-            elif not body.confirmed:
-                decision = "confirmation_required"
-            elif action == "REFUND":
-                order = create_refund(body.order_id, body.confirmed)
-                decision = order["status"]
-                tools.append({"name": "create_refund", "result": decision})
+        words = await run.resolve(client, text, tools)
+    decision, order = tools.decision, tools.order
+    outcome = verified_outcome(decision, order)
+    if not words or (decision not in ("refunded", "already_refunded") and CLAIMS_REFUND.search(words)):
+        words = outcome  # never repeat a claim that the database does not support
     return {
-        "run_id": run.run_id,
-        "decision": decision,
-        "action": action,
-        "reply": receipt_text(decision, order),
-        "order_id": body.order_id,
-        "amount_inr": order["amount_inr"],
-        "receipt": order.get("receipt"),
-        "trace_ids": run.trace_ids,
-        "tools": tools,
-        "prompt_version": run.version,
-        "cost_inr": float(run.cost),
+        "run_id": run.run_id, "decision": decision, "reply": words, "outcome": outcome,
+        "order_id": (order or {}).get("order_id") or body.order_id, "amount_inr": (order or {}).get("amount_inr", 0),
+        "receipt": (order or {}).get("receipt"), "escalated": tools.escalated, "trace_ids": run.trace_ids, "tools": run.steps,
+        "prompt_version": run.version, "cost_inr": float(run.cost), "provider": run.provider,
         "latency_ms": round((time.monotonic() - started) * 1000, 2),
-        "provider": run.provider,
     }

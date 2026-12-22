@@ -24,8 +24,8 @@ TOOL = {
 
 def complete(url: str, **body):
     data = json.dumps({"temperature": 0, "max_tokens": 128, **body}).encode()
-    request = Request(url + "/chat/completions", data, {"Content-Type": "application/json"})
-    return urlopen(request, timeout=120)
+    request = Request(url + "/chat/completions", data, {"Content-Type": "application/json"})  # noqa: S310
+    return urlopen(request, timeout=120)  # noqa: S310
 
 
 def smoke(provider: str):

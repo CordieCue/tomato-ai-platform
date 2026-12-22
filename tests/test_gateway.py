@@ -169,9 +169,12 @@ def test_all_providers_down_is_a_clear_503(platform):
 def test_policies_choose_different_providers(platform):
     created = platform.admin("POST", "/api/teams", json={"name": "Routing", "routes": {"vip": "quality", "chat": "fastest"}})
     key = created.json()["api_key"]
-    for route, provider in (("default", "alpha"), ("vip", "beta"), ("chat", "beta")):
+    for route, provider in (("default", "alpha"), ("vip", "beta")):
         assert platform.chat(key, headers={"X-Tomato-Route": route}).headers["x-tomato-provider"] == provider
-    platform.redis.set("lat:beta", 5000)
+    # Pin both measurements: live timings on a busy machine would make this a coin toss.
+    platform.redis.mset({"lat:alpha": 900, "lat:beta": 100})
+    assert platform.chat(key, headers={"X-Tomato-Route": "chat"}).headers["x-tomato-provider"] == "beta"
+    platform.redis.mset({"lat:alpha": 100, "lat:beta": 5000})
     assert platform.chat(key, headers={"X-Tomato-Route": "chat"}).headers["x-tomato-provider"] == "alpha"
     assert platform.chat(key, model="large").headers["x-tomato-provider"] == "beta"
 
@@ -307,14 +310,14 @@ def test_schema_exhaustion_is_an_error(platform):
 
 def test_promotion_changes_live_prompt_without_restart(platform):
     key = platform.team()
-    body = {"tomato": {"prompt": {"name": "refund", "variables": {"order_id": "T101"}}}}
+    body = {"tomato": {"prompt": {"name": "refund", "variables": {"brand": "Tomato", "refund_window_hours": "48"}}}}
     first = platform.chat(key, **body)
     assert first.headers["x-tomato-prompt"] == "refund:v1"
     assert platform.admin("POST", "/api/prompts/refund/promote", json={"version": 2}).status_code == 200
     second = platform.chat(key, **body)
     assert second.headers["x-tomato-prompt"] == "refund:v2"
     prompts = [call["messages"][0]["content"] for call in platform.providers.calls()]
-    assert "T101" in prompts[0] and prompts[0] != prompts[1] and "tomato" not in platform.providers.calls()[0]
+    assert "Tomato" in prompts[0] and prompts[0] != prompts[1] and "tomato" not in platform.providers.calls()[0]
     assert platform.chat(key, tomato={"prompt": {"name": "missing"}}).status_code == 404
 
 

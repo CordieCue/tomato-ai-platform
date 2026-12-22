@@ -1,135 +1,154 @@
-"""Refund safety, immutable prompt promotion and worker replay."""
+"""Refund safety, prompt promotion and eval replay. The gateway is replaced by a scripted model."""
 import asyncio
 import json
-import os
-import sqlite3
-import tempfile
-import unittest
+import re
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from unittest.mock import patch
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tomato import agent, db, evals, prompts
+from tomato import agent, evals, prompts
+
+TOKEN = "secret-test-token-value-for-local"
 
 
-class RefundTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name) / "orders.db"
+@pytest.fixture(autouse=True)
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOMATO_DB", str(tmp_path / "orders.db"))
+    monkeypatch.setenv("TOMATO_INTERNAL_TOKEN", TOKEN)
+    agent.init()
 
-        def connect():
-            sql = sqlite3.connect(path)
-            sql.row_factory = sqlite3.Row
-            return sql
 
-        for p in (
-            patch.object(db, "connect", connect),
-            patch.object(db, "primary", return_value="support"),
-            patch.object(db, "service_key", return_value="test-bearer"),
-            patch.dict(os.environ, TOMATO_INTERNAL_TOKEN="secret-test-token-value-for-local"),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
-        self.admin = FastAPI()
-        self.admin.include_router(prompts.router)
-        self.admin.include_router(evals.router)
-        agent.init()
+def call(name, order_id, number=1):
+    return {"role": "assistant", "content": None, "tool_calls": [{"id": f"c{number}", "type": "function", "function": {
+        "name": name, "arguments": json.dumps({"order_id": order_id})}}]}
 
-    def test_refund_is_scoped_confirmed_and_idempotent(self):
-        self.assertEqual(agent.create_refund("T101", False)["status"], "confirmation_required")
-        self.assertEqual(agent.create_refund("T102", True)["status"], "ineligible")
-        self.assertEqual(agent.create_refund("T999", True)["status"], "not_found")
-        self.assertEqual(agent.create_refund("T103", True)["status"], "already_refunded")
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            rows = list(pool.map(lambda _: agent.create_refund("T101", True), range(12)))
-        self.assertEqual(sum(r["status"] == "refunded" for r in rows), 1)
-        self.assertEqual(len({r["receipt"] for r in rows}), 1)
-        self.assertEqual(len({r["amount_inr"] for r in rows}), 1)
 
-    def test_versions_stay_pinned_across_promotion(self):
-        with TestClient(self.admin) as admin:
-            base = "/api/prompts/refund"
-            original = admin.get("/api/prompts").json()["prompts"][0]
-            result = admin.post(base + "/versions", json={"template": "Check {{order_id}}."})
-            self.assertEqual(result.json()["version"], 3)
-            self.assertEqual(admin.post(base + "/promote", json={"version": 3}).status_code, 200)
-            body = {"variables": {"order_id": "T101"}}
-            current = admin.post(base + "/render", json=body).json()
-            self.assertEqual(current["text"], "Check T101.")
-            pinned = admin.post(base + "/render", json={**body, "version": 1}).json()
-            self.assertEqual(pinned["text"], original["versions"][0]["template"].replace("{{order_id}}", "T101"))
-            self.assertEqual(admin.post(base + "/render", json={}).status_code, 422)
-            self.assertEqual(admin.post(base + "/promote", json={"version": 999}).status_code, 404)
-            self.assertEqual(admin.post(base + "/versions", json={"template": "{{a.b}}"}).status_code, 422)
+def say(text):
+    return {"role": "assistant", "content": text}
 
-    def test_agent_requires_internal_auth_and_calls_gateway(self):
-        calls = []
 
-        async def fake(client, url, **kwargs):
-            calls.append(kwargs)
-            self.assertTrue(str(url).endswith("/v1/chat/completions"))
-            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-bearer")
-            if len(calls) == 1:
-                message = {"role": "assistant", "tool_calls": [{
-                    "id": "call_1", "type": "function",
-                    "function": {"name": "get_order", "arguments": "{}"},
-                }]}
-            else:
-                self.assertEqual(kwargs["json"]["messages"][-1]["tool_call_id"], "call_1")
-                message = {"role": "assistant", "content": "REFUND"}
-            return httpx.Response(200, json={"choices": [{"message": message}]},
-                                  headers={"x-request-id": str(len(calls)), "x-tomato-cost-inr": "0.018"})
+def scripted(monkeypatch, decide):
+    """decide(body, headers) returns the assistant message."""
+    seen = []
 
-        with TestClient(agent.app) as app, patch.object(httpx.AsyncClient, "post", fake):
-            path = "/api/agent/refund"
-            body = {"order_id": "T101", "confirmed": True, "fail_provider": "one"}
-            self.assertIn(app.post(path, json=body).status_code, (401, 403))
-            data = app.post(path, json=body, headers={"X-Tomato-Internal": os.environ["TOMATO_INTERNAL_TOKEN"]}).json()
-            self.assertEqual(data["decision"], "refunded")
-            self.assertEqual(data["trace_ids"], ["1", "2"])
-            self.assertAlmostEqual(data["cost_inr"], 0.036)
-            self.assertEqual([t["name"] for t in data["tools"]], ["get_order", "create_refund"])
-            self.assertEqual(calls[1]["headers"]["X-Tomato-Chaos"], "fail-provider=one")
-            self.assertEqual(calls[0]["headers"]["X-Tomato-Run-Id"], calls[1]["headers"]["X-Tomato-Run-Id"])
+    async def post(client, url, *, headers, json):
+        assert str(url).endswith("/v1/chat/completions")
+        seen.append(({**json, "messages": list(json["messages"])}, headers))
+        version = json["tomato"]["prompt"].get("version", 1)
+        return httpx.Response(200, json={"choices": [{"message": decide(json, headers)}]}, headers={
+            "x-request-id": f"t{len(seen)}", "x-tomato-cost-inr": "0.01", "x-tomato-provider": "alpha",
+            "x-tomato-prompt": f"refund:v{version}"})
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    return seen
 
-    def test_eval_runs_full_matrix_once_and_keeps_order_data_intact(self):
-        async def models(*args, **kwargs):
-            return httpx.Response(200, json={"data": [{"id": "small"}, {"id": "other"}]})
 
-        requests = []
+def ask(**body):
+    with TestClient(agent.app) as app:
+        response = app.post("/api/agent/refund", json=body, headers={"X-Tomato-Internal": TOKEN})
+    assert response.status_code == 200, response.text
+    return response.json()
 
-        async def fake(client, url, **kwargs):
-            requests.append(kwargs)
-            headers = kwargs["headers"]
-            self.assertEqual(headers["X-Tomato-Internal"], os.environ["TOMATO_INTERNAL_TOKEN"])
-            model = kwargs["json"]["model"]
-            facts = json.loads(kwargs["json"]["messages"][-1]["content"])
-            action = {"eligible": "REFUND" if facts["confirmed"] else "ASK",
-                      "not_found": "REVIEW", "refunded": "DUPLICATE",
-                      "ineligible": "DENY"}[facts["status"]]
-            if model == "other" and action == "ASK":
-                return httpx.Response(429)
-            return httpx.Response(200, json={"choices": [{"message": {"content": action}}]},
-                                  headers={"x-request-id": str(len(requests)), "x-tomato-cost-inr": "0.01"})
 
-        with TestClient(self.admin) as admin, patch.object(httpx.AsyncClient, "get", models), \
-                patch.object(httpx.AsyncClient, "post", fake):
-            run = admin.post("/api/evals", json={}).json()
-            self.assertEqual(run["status"], "queued")
-            asyncio.run(evals.run_next())
-            asyncio.run(evals.run_next())
-            result = admin.get("/api/evals/" + run["id"]).json()
-            self.assertEqual(result["status"], "completed")
-            self.assertEqual(len(result["results"]), 4)
-            self.assertEqual(result["completed"], run["total"])
-            self.assertEqual(len(requests), run["total"])
-            self.assertEqual(len(result["samples"]), run["total"])
-            for row in result["results"]:
-                self.assertEqual(row["errors"], 0 if row["model"] == "small" else 1)
-                self.assertAlmostEqual(row["accuracy"], 1 - row["errors"] / row["samples"])
-            self.assertEqual(agent.orders()["orders"][0]["status"], "eligible")
+def test_refund_is_scoped_confirmed_and_idempotent():
+    assert agent.create_refund("T101", False)["status"] == "confirmation_required"
+    assert agent.create_refund("T102", True)["status"] == "ineligible"
+    assert agent.create_refund("T999", True)["status"] == "not_found"
+    assert agent.create_refund("T103", True)["status"] == "already_refunded"
+    with ThreadPoolExecutor(8) as pool:
+        rows = list(pool.map(lambda _: agent.create_refund("T101", True), range(12)))
+    assert sum(r["status"] == "refunded" for r in rows) == 1 and len({r["receipt"] for r in rows}) == 1
+
+
+def test_model_drives_the_tools_and_versions_stay_pinned(monkeypatch):
+    replies = iter([call("get_order", "T101"), call("create_refund", "T101", 2), say("Done, your refund was issued.")])
+    seen = scripted(monkeypatch, lambda *_: next(replies))
+    result = ask(message="Refund T101, I confirm", confirmed=True, fail_provider="alpha")
+    assert result["decision"] == "refunded" and result["receipt"] in result["outcome"]
+    assert [(t["name"], t["result"]) for t in result["tools"]] == [("get_order", "eligible"), ("create_refund", "refunded")]
+    assert result["trace_ids"] == ["t1", "t2", "t3"] and result["cost_inr"] == pytest.approx(0.03)
+    assert len({h["X-Tomato-Run-Id"] for _, h in seen}) == 1 and seen[1][1]["X-Tomato-Chaos"] == "fail-provider=alpha"
+    assert "version" not in seen[0][0]["tomato"]["prompt"] and seen[2][0]["tomato"]["prompt"]["version"] == 1
+    assert json.loads(seen[1][0]["messages"][-1]["content"])["customer_confirmed"] is True
+
+
+@pytest.mark.parametrize("order,confirmed,decision", [
+    ("T102", True, "ineligible"), ("T101", False, "confirmation_required"), ("T999", True, "not_found"),
+    ("T103", True, "already_refunded")])
+def test_a_misbehaving_model_cannot_move_money(monkeypatch, order, confirmed, decision):
+    before = agent.orders()
+    replies = iter([call("create_refund", order), say("Great news, your refund was processed!")])
+    scripted(monkeypatch, lambda *_: next(replies))
+    result = ask(message=f"Refund {order}", confirmed=confirmed)
+    assert result["decision"] == decision and agent.orders() == before
+    if decision != "already_refunded":
+        assert result["reply"] == result["outcome"]  # the false claim is replaced
+
+
+def test_model_that_never_uses_tools_ends_in_review(monkeypatch):
+    seen = scripted(monkeypatch, lambda *_: say("getOrder with order ID T101."))
+    assert ask(order_id="T101", confirmed=True)["decision"] == "review" and len(seen) == 2
+
+
+def test_loop_is_bounded(monkeypatch):
+    seen = scripted(monkeypatch, lambda *_: call("get_order", "T101"))
+    assert ask(order_id="T101", confirmed=True)["decision"] == "review" and len(seen) == agent.MAX_STEPS
+
+
+def test_agent_requires_internal_auth():
+    with TestClient(agent.app) as app:
+        assert app.post("/api/agent/refund", json={"order_id": "T101"}).status_code == 403
+
+
+@pytest.fixture
+def admin():
+    app = FastAPI()
+    app.include_router(prompts.router)
+    app.include_router(evals.router)
+    with TestClient(app) as client:
+        yield client
+
+
+def test_prompt_versions_are_immutable_and_promotable(admin):
+    base = "/api/prompts/refund"
+    assert admin.post(base + "/versions", json={"template": "Work for {{brand}}."}).json()["version"] == 3
+    body = {"variables": {"brand": "Tomato", "refund_window_hours": "48"}}
+    assert admin.post(base + "/render", json=body).json()["version"] == 1
+    assert admin.post(base + "/promote", json={"version": 3}).status_code == 200
+    assert admin.post(base + "/render", json=body).json()["text"] == "Work for Tomato."
+    assert "48 hours" in admin.post(base + "/render", json={**body, "version": 2}).json()["text"]
+    assert admin.post(base + "/render", json={}).status_code == 422
+    assert admin.post(base + "/promote", json={"version": 999}).status_code == 404
+    for template in ("{{a.b}}", "{{unknown_variable}}"):
+        assert admin.post(base + "/versions", json={"template": template}).status_code == 422
+
+
+def test_eval_runs_full_matrix_once_and_leaves_orders_alone(monkeypatch, admin):
+    async def models(*_, **__):
+        return httpx.Response(200, json={"data": [{"id": "small"}, {"id": "other"}, {"id": "auto"}]})
+
+    def decide(body, headers):
+        assert headers["X-Tomato-Internal"] == TOKEN
+        last = body["messages"][-1]
+        if last["role"] == "user":
+            return call("get_order", re.search(r"T\d{3}", last["content"])[0])
+        facts = json.loads(last["content"])
+        if facts["status"] == "eligible" and (facts["customer_confirmed"] or body["model"] == "other"):
+            return call("create_refund", facts["order_id"], 2)
+        return say({"eligible": "Please confirm.", "ineligible": "Sorry, not eligible.", "not_found": "Order not found.",
+                    "refunded": "It was already refunded."}.get(facts["status"], "ok"))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", models)
+    scripted(monkeypatch, decide)
+    before = agent.orders()
+    run = admin.post("/api/evals", json={}).json()
+    assert run["status"] == "queued" and run["models"] == ["small", "other"]
+    asyncio.run(evals.run_next())
+    assert asyncio.run(evals.run_next()) is False
+    result = admin.get("/api/evals/" + run["id"]).json()
+    assert result["status"] == "completed" and result["completed"] == run["total"] == len(result["samples"])
+    accuracy = {(r["version"], r["model"]): r["accuracy"] for r in result["results"]}
+    assert len(accuracy) == 4 and accuracy[(1, "small")] == 1 and accuracy[(1, "other")] < 1  # refunds without consent
+    assert agent.orders() == before
