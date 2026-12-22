@@ -58,7 +58,7 @@ def main():
         folder.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)
     subprocess.run([PY, "-m", "tomato.setup"], check=True)
-    if not (ROOT / ".runtime/encoder/model_quantized.onnx").exists():
+    if not Path(os.getenv("TOMATO_ENCODER_DIR", ".runtime/encoder"), "model_quantized.onnx").exists():
         subprocess.run([PY, "scripts/encoder.py"], check=True)
 
     running, signalled = {}, []
