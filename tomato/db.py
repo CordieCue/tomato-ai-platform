@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS ledger(
  input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
  rates TEXT NOT NULL, cached_tokens INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS balances(
+ team_id TEXT NOT NULL, period TEXT NOT NULL, tokens INTEGER NOT NULL, amount INTEGER NOT NULL,
+ PRIMARY KEY(team_id, period)
+);
 CREATE INDEX IF NOT EXISTS team_ledger ON ledger(team_id, period, status);
 CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
 CREATE TABLE IF NOT EXISTS traces(
@@ -45,15 +49,26 @@ CREATE TABLE IF NOT EXISTS traces(
  provider TEXT, model TEXT, prompt TEXT, status INTEGER, latency_ms REAL,
  ttft_ms REAL, input_tokens INTEGER, output_tokens INTEGER, cost_inr REAL,
  cache TEXT, fallback INTEGER, error TEXT, attempts TEXT, redactions INTEGER,
- variant TEXT, overhead_ms REAL
+ variant TEXT, overhead_ms REAL, similarity REAL, preview TEXT, stream INTEGER
 );
 CREATE INDEX IF NOT EXISTS traces_at ON traces(at);
 CREATE INDEX IF NOT EXISTS traces_run ON traces(run_id);
 CREATE TABLE IF NOT EXISTS cache(
- scope TEXT, signature TEXT, expires REAL, embedding BLOB, response TEXT, PRIMARY KEY(scope, signature)
+ scope TEXT, question TEXT, expires REAL, embedding BLOB, signature TEXT, response TEXT,
+ PRIMARY KEY(scope, question)
 );
 CREATE INDEX IF NOT EXISTS cache_ttl ON cache(expires);
 CREATE TABLE IF NOT EXISTS quality(model TEXT PRIMARY KEY, score REAL);
+CREATE TABLE IF NOT EXISTS experiments(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, route TEXT NOT NULL, control TEXT NOT NULL, candidate TEXT NOT NULL,
+ percent REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_experiment ON experiments(kind, route) WHERE active=1;
+CREATE TABLE IF NOT EXISTS shadow_results(
+ request_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, at REAL NOT NULL, primary_model TEXT, candidate TEXT,
+ similarity REAL, same_action INTEGER, primary_ms REAL, candidate_ms REAL, primary_inr REAL, candidate_inr REAL,
+ error TEXT
+);
 """
 
 
@@ -75,7 +90,7 @@ def connect():
                 with db:
                     db.execute("""INSERT OR IGNORE INTO teams VALUES
                         ('support','Customer support',300,?,10000000,'cheapest','[]',
-                         3600,0.82,'{}',?,0)""", (5000 * MILLION, time.time()))
+                         3600,0.78,'{}',?,0)""", (5000 * MILLION, time.time()))
                 _ready.add(path)
     return db
 
@@ -114,7 +129,7 @@ def create_team(db, data, evaluator=False):
                 data.token_budget, data.policy, json.dumps(data.blocked_topics),
                 data.cache_ttl, data.cache_threshold, json.dumps(data.routes),
                 time.time(), int(evaluator)))
-    return team_id, issue_key(db, team_id, time.time() + 86400 if evaluator else None)
+    return team_id, issue_key(db, team_id, time.time() + 7 * 86400 if evaluator else None)
 
 
 def authenticate(key):

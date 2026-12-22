@@ -10,6 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 load_dotenv()
 REDIS_URL = os.getenv("TOMATO_REDIS_URL", "redis://127.0.0.1:6389/0")
 EVAL_ENABLED = os.getenv("TOMATO_EVAL_ENABLED", "false").lower() in ("1", "true", "yes")
+MAX_OUTPUT = int(os.getenv("TOMATO_MAX_OUTPUT_TOKENS", "4096"))
+DEFAULT_OUTPUT = int(os.getenv("TOMATO_DEFAULT_OUTPUT_TOKENS", "512"))
+CONTROL_URL = os.getenv("TOMATO_CONTROL_URL", "http://127.0.0.1:8732").rstrip("/")
+AGENT_URL = os.getenv("TOMATO_AGENT_URL", "http://127.0.0.1:8733").rstrip("/")
+TRACE_PREVIEW = os.getenv("TOMATO_TRACE_PREVIEW", "false").lower() in ("1", "true", "yes")
+DEBUG = os.getenv("TOMATO_DEBUG", "false").lower() in ("1", "true", "yes")
 POLICIES = Literal["cheapest", "fastest", "quality"]
 
 
@@ -53,7 +59,7 @@ class TeamSpec(BaseModel):
     policy: POLICIES = "cheapest"
     blocked_topics: list[str] = Field(default_factory=list, max_length=100)
     cache_ttl: int = Field(default=3600, ge=0, le=86400 * 30)
-    cache_threshold: float = Field(default=0.82, ge=0, le=1)
+    cache_threshold: float = Field(default=0.78, ge=0, le=1)
     routes: dict[str, POLICIES] = Field(default_factory=dict, max_length=50)
 
     @field_validator("blocked_topics")

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, closing
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import db
 
@@ -64,6 +64,14 @@ class Promote(BaseModel):
 
 
 class Bindings(BaseModel):
+    version: int | None = Field(default=None, ge=1)
+    variables: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+
+class Reference(BaseModel):
+    """How a caller names a registry prompt in the chat request body."""
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     version: int | None = Field(default=None, ge=1)
     variables: dict[str, str] = Field(default_factory=dict, max_length=32)
 

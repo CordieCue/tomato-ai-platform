@@ -42,25 +42,37 @@ def cost(provider, inputs, outputs, cached=0):
     return math.ceil((inputs - cached) * provider.input_inr + cached * cache_price + outputs * provider.output_inr)
 
 
-def reserve(team, request_id, provider, payload, output_limit):
+def estimate_tokens(payload):
     # One token per byte plus chat-template headroom is a conservative bound for
     # the configured text BPEs. Cover message framing, tool schemas and history.
-    size = len(json.dumps(payload, ensure_ascii=False).encode()) + 64 + 16 * len(payload["messages"])
+    billed = {k: v for k, v in payload.items() if k in ("messages", "tools", "response_format")}
+    return len(json.dumps(billed, ensure_ascii=False).encode()) + 64 + 16 * len(payload["messages"])
+
+
+def adjust(db, team_id, current, tokens, amount):
+    """Keep the running balance in the same transaction as its ledger row, so admission stays O(1)."""
+    db.execute("""INSERT INTO balances VALUES(?,?,?,?) ON CONFLICT(team_id,period)
+                  DO UPDATE SET tokens=tokens+excluded.tokens, amount=amount+excluded.amount""",
+               (team_id, current, tokens, amount))
+
+
+def reserve(team, request_id, provider, payload, output_limit):
+    size = estimate_tokens(payload)
     upper = cost(provider, size, output_limit)
     hold = uuid.uuid4().hex
     current = period()
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        used = db.execute("""SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(amount),0)
-                          FROM ledger WHERE team_id=? AND period=?""", (team["id"], current)).fetchone()
+        used = db.execute("SELECT tokens,amount FROM balances WHERE team_id=? AND period=?",
+                          (team["id"], current)).fetchone() or (0, 0)
         caps = db.execute("SELECT token_budget,budget FROM teams WHERE id=?", (team["id"],)).fetchone()
         if used[1] + upper > caps["budget"]:
             raise Denied("budget_exceeded", "Team INR budget exhausted or insufficient for this request")
         if used[0] + size + output_limit > caps["token_budget"]:
             raise Denied("token_budget_exceeded", "Team token budget insufficient for this request")
         if team["evaluator"]:
-            total = db.execute("""SELECT COALESCE(SUM(amount),0) FROM ledger JOIN teams
-                  ON ledger.team_id=teams.id WHERE teams.evaluator=1 AND period=?""", (current,)).fetchone()[0]
+            total = db.execute("""SELECT COALESCE(SUM(amount),0) FROM balances JOIN teams
+                  ON balances.team_id=teams.id WHERE teams.evaluator=1 AND period=?""", (current,)).fetchone()[0]
             if total + upper > float(os.getenv("TOMATO_EVAL_CAP_INR", "500")) * MILLION:
                 raise Denied("eval_budget_exceeded", "Evaluation allocation exhausted")
         db.execute("""INSERT INTO ledger
@@ -68,6 +80,7 @@ def reserve(team, request_id, provider, payload, output_limit):
             VALUES(?,?,?,?,?,?,?,?,?,'pending',?)""",
             (hold, request_id, team["id"], current, time.time(), provider.name, provider.model,
              size + output_limit, upper, json.dumps([provider.input_inr, provider.output_inr, provider.cached_inr])))
+        adjust(db, team["id"], current, size + output_limit, upper)
     return hold
 
 
@@ -75,17 +88,25 @@ def settle(hold, provider, usage):
     """None means missing usage. Keep the reservation until reconciliation."""
     if usage is None:
         return None
-    inputs = usage["prompt_tokens"]
-    outputs = usage["completion_tokens"]
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    inputs = usage.get("prompt_tokens") or 0
+    outputs = usage.get("completion_tokens") or 0
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
     amount = cost(provider, inputs, outputs, cached)
     with closing(connect()) as db, db:
-        db.execute("""UPDATE ledger SET tokens=?, amount=?, input_tokens=?,
-            output_tokens=?, cached_tokens=?, status='settled' WHERE id=? AND status='pending'""",
-            (inputs + outputs, amount, inputs, outputs, cached, hold))
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM ledger WHERE id=? AND status='pending'", (hold,)).fetchone()
+        if row:
+            db.execute("""UPDATE ledger SET tokens=?, amount=?, input_tokens=?,
+                output_tokens=?, cached_tokens=?, status='settled' WHERE id=?""",
+                (inputs + outputs, amount, inputs, outputs, cached, hold))
+            adjust(db, row["team_id"], row["period"], inputs + outputs - row["tokens"], amount - row["amount"])
     return amount / MILLION
 
 
 def release(hold):
+    """The provider never started, so remove the reservation entirely."""
     with closing(connect()) as db, db:
-        db.execute("DELETE FROM ledger WHERE id=? AND status='pending'", (hold,))
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("DELETE FROM ledger WHERE id=? AND status='pending' RETURNING *", (hold,)).fetchone()
+        if row:
+            adjust(db, row["team_id"], row["period"], -row["tokens"], -row["amount"])
