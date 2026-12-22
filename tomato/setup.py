@@ -10,7 +10,7 @@ if __name__ == "__main__":
         with os.fdopen(fd, "w") as out:
             for key in ("TOMATO_ADMIN_TOKEN", "TOMATO_INTERNAL_TOKEN"):
                 print(f"{key}={secrets.token_urlsafe(36)}", file=out)
-            print("TOMATO_EVAL_ENABLED=true", file=out)
+            print("TOMATO_EVAL_ENABLED=true\nTOMATO_TRACE_PREVIEW=true", file=out)
         print("Created .env with new admin and service tokens.")
     else:
         print("Using existing .env")
