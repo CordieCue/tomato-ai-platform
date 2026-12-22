@@ -1,4 +1,10 @@
-"""Small, exact cosine index over tenant-partitioned public support FAQs."""
+"""Tenant-isolated semantic cache.
+
+Similarity alone cannot decide reuse: "Delhi to Mumbai" and "Mumbai to Delhi" score 0.99, and
+adding "not" barely moves a vector. Embeddings only propose candidates. A cached answer is served
+when its question signature (specific terms, numbers, negation, answer type and direction) also
+agrees. That trades some hits for never knowingly answering a different question.
+"""
 import hashlib
 import json
 import os
@@ -9,38 +15,90 @@ from pathlib import Path
 
 from .db import connect
 
-# Only immutable policy questions with no private slots or mutable tool context.
-INTENTS = {
-    "refund_time": r"(?=.*\brefunds?\b)(?=.*\b(?:long|time|days|when|duration)\b)",
-    "cancel_steps": r"(?=.*\bcancel\b)(?=.*\b(?:how|steps|process)\b)",
-    "payment_methods": r"(?=.*\bpayments?\b)(?=.*\b(?:methods?|options?|accepted|accept)\b)",
-}
-VOCABULARY = set("""a an the please what is are usually typical typically does do it take takes how much long
-time for to arrive processed process processing get issued appear come through receive take days many when
-will can i be credited back reach refunds refund duration of on tomato your you our at order cancel an
-steps orders cancelling cancellation that should tell me available supported accepted accept which
-methods method payment payments options option about could explain there by""".split())
+ENCODER_VERSION = "minilm-l6-v2-q8-masked"
+# Words that frame a question without changing which answer is correct.
+FRAMING = set("""a an the is are was were be been am do does did can could would will shall should may might
+of in on at for by with as and or it its this that these those there here i me my mine we us our you your
+yours please kindly tell explain describe define definition give show let know want need like just about
+what whats which who whom whose when where why how much many long time times duration days hours
+take takes taken taking get gets getting got receive received have has had help
+way ways step steps process procedure processing method methods option options
+available accept accepted accepts support supported mean means meaning called name exactly usually typically
+city sentence word brief briefly short quick simple hi hello hey thanks thank tomato""".split())
+SYNONYMS = {"reimbursement": "refund", "reimburse": "refund", "cancellation": "cancel", "cancelling": "cancel",
+            "purchase": "order", "cost": "price", "costs": "price", "delivery": "deliver", "pay": "payment"}
+NEGATIONS = {"not", "no", "never", "without", "cannot", "except", "neither", "nor", "unless", "नहीं", "मत", "nahi"}
+DIRECTIONAL = {"from", "to", "into", "than", "before", "after", "over", "versus", "vs", "until", "since", "से"}
+# Answers to these depend on when or by whom they are asked.
+VOLATILE = set("""today tonight tomorrow yesterday now currently current latest recent recently live status track
+tracking balance weather news random another again different more continue आज अभी कल""".split())
+ANSWER_TYPES = (
+    ("who", r"\b(who|whom|whose)\b"),
+    ("where", r"\bwhere\b"),
+    ("why", r"\b(why|reason|reasons)\b"),
+    ("quantity", r"\b(how (much|many)|price|costs?|fees?)\b"),
+    ("when", r"\b(when|how long|duration|what time|(processing|delivery|refund) time)\b"),
+    ("howto", r"\b(how (do|can|to|should|would|could)|steps?|process|procedure|ways? to)\b"),
+)
+PARAMS = {"messages", "model", "temperature", "stream", "stream_options", "max_tokens",
+          "max_completion_tokens", "n", "top_p", "seed", "user"}
 
 
-def scope(team, route, provider, body, redactions, forced):
-    if (forced or redactions or not team["cache_ttl"] or route not in ("default", "faq")
-            or body.get("tools") or body.get("functions") or body.get("response_format")
-            or body.get("temperature", 0) != 0 or len(body["messages"]) != 1
-            or set(body) - {"messages", "model", "temperature", "stream", "stream_options",
-                             "max_tokens", "max_completion_tokens", "n"}):
+def stem(word):
+    word = SYNONYMS.get(word, word)
+    if not word.isascii() or len(word) < 4 or any(c.isdigit() for c in word):
+        return word
+    for suffix, keep in (("ies", "y"), ("sses", "ss"), ("ing", ""), ("ed", ""), ("s", "")):
+        if word.endswith(suffix) and not word.endswith("ss") and len(word) - len(suffix) >= 3:
+            word = word[: -len(suffix)] + keep
+            break
+    return SYNONYMS.get(word, word)
+
+
+def words(text):
+    text = re.sub(r"[’`]", "'", text.casefold())
+    text = re.sub(r"\b(can|won|don|doesn|isn|aren|didn|shouldn|wouldn|couldn|wasn|weren|hasn|haven)'?t\b", " not ", text)
+    text = re.sub(r"'(s|re|ve|ll|d|m)\b", " ", text)
+    found = (w.strip(".,;:!?\"'()[]{}<>*_~।") for w in re.split(r"[\s/]+", text))
+    return [w for w in found if w]
+
+
+def signature(query):
+    """What must match exactly before one answer can stand in for another."""
+    tokens = words(query)
+    specific = [stem(w) for w in tokens if w not in FRAMING and w not in NEGATIONS and w not in DIRECTIONAL]
+    links = sorted({w for w in tokens if w in DIRECTIONAL} - {"to"})
+    # "to" only marks direction when it joins two things, as in "from Delhi to Mumbai" or "usd to inr".
+    directed = bool(links) or any(
+        w == "to" and 0 < i < len(tokens) - 1 and tokens[i - 1] not in FRAMING and tokens[i + 1] not in FRAMING
+        for i, w in enumerate(tokens))
+    kind = next((name for name, pattern in ANSWER_TYPES if re.search(pattern, " ".join(tokens))), "what")
+    return {
+        "terms": specific if directed or len(set(specific)) > 2 else sorted(set(specific)),
+        "links": links,
+        "negated": sum(w in NEGATIONS for w in tokens) % 2,
+        "kind": kind,
+    }
+
+
+def compatible(a, b):
+    return a == b
+
+
+def scope(team, route, body, redactions):
+    """Return (partition, query) or None when the request must not touch the cache."""
+    messages = body["messages"]
+    if (redactions or not team["cache_ttl"] or set(body) - PARAMS or body.get("temperature") not in (None, 0)
+            or messages[-1].get("role") != "user" or not isinstance(messages[-1].get("content"), str)
+            or any(m.get("role") not in ("system", "developer") for m in messages[:-1])):
         return None
-    turn = body["messages"][0]
-    if turn.get("role") != "user" or not isinstance(turn.get("content"), str) or len(turn) != 2:
+    query = " ".join(messages[-1]["content"].split())
+    tokens = set(words(query))
+    if not 2 <= len(tokens) <= 60 or len(query) > 400 or tokens & VOLATILE or not signature(query)["terms"]:
         return None
-    query = " ".join(turn["content"].casefold().rstrip(" ?.!").split())
-    if not set(query.split()).issubset(VOCABULARY):
-        return None
-    intents = [k for k, pattern in INTENTS.items() if re.match(pattern, query)]
-    if len(intents) != 1:
-        return None
-    partition = [team["id"], route, team["policy"], team["routes"], team["blocked_topics"],
-                 provider.name,provider.model, team["cache_ttl"], intents[0], body.get("temperature"),
-                 body.get("max_completion_tokens", body.get("max_tokens")), "minilm-v1"]
+    partition = [team["id"], route, body.get("model"), team["policy"], team["routes"].get(route), messages[:-1],
+                 body.get("max_completion_tokens", body.get("max_tokens")), body.get("top_p"), body.get("seed"),
+                 ENCODER_VERSION]
     return hashlib.sha256(json.dumps(partition, sort_keys=True).encode()).hexdigest(), query
 
 
@@ -54,44 +112,49 @@ class Encoder:
         opts.inter_op_num_threads = 1
         self.model = ort.InferenceSession(str(root / "model_quantized.onnx"), opts, providers=["CPUExecutionProvider"])
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+        # The published tokenizer pads to 128. Padding would dominate the mean-pooled vector.
+        self.tokenizer.no_padding()
+        self.tokenizer.enable_truncation(256)
 
-    def embed(self, query):
+    def embed(self, text):
         import numpy as np
-        tokens = self.tokenizer.encode(query)
-        if len(tokens.ids) > 256:
-            return None
+        tokens = self.tokenizer.encode(text.casefold())
         vectors = self.model.run(None, {
             "input_ids": np.asarray([tokens.ids], dtype=np.int64),
             "attention_mask": np.asarray([tokens.attention_mask], dtype=np.int64),
             "token_type_ids": np.asarray([tokens.type_ids], dtype=np.int64),
         })[0]
         pooled = vectors[0].mean(axis=0)
-        return pooled / np.linalg.norm(pooled)
+        return (pooled / np.linalg.norm(pooled)).astype(np.float32)
 
 
 def lookup(encoder, key, threshold):
+    """Return (vector, answer, similarity). Similarity is reported even when verification rejects."""
     import numpy as np
     partition, query = key
     vector = encoder.embed(query)
-    if vector is None:
-        return None, None
+    wanted = signature(query)
+    best, answer = 0.0, None
     with closing(connect()) as db:
-        rows = db.execute("""SELECT embedding,response FROM cache WHERE scope=? AND expires>?
-                                ORDER BY expires DESC LIMIT 256""", (partition, time.time()))
-        best, answer = threshold - 1e-7, None
-        for row in rows:
-            similarity = np.dot(vector, np.frombuffer(row["embedding"], dtype=np.float32))
-            if similarity >= best:
-                best, answer = similarity, row["response"]
-    return vector, json.loads(answer) if answer else None
+        rows = db.execute("""SELECT embedding,response,signature FROM cache WHERE scope=? AND expires>?
+                             ORDER BY expires DESC LIMIT 512""", (partition, time.time())).fetchall()
+    ranked = sorted(((float(np.dot(vector, np.frombuffer(r["embedding"], dtype=np.float32))), i)
+                     for i, r in enumerate(rows)), reverse=True)
+    for similarity, index in ranked:
+        best = max(best, similarity)
+        if similarity < threshold - 1e-6:
+            break
+        if compatible(wanted, json.loads(rows[index]["signature"])):
+            return vector, json.loads(rows[index]["response"]), similarity
+    return vector, answer, best
 
 
 def save(key, vector, ttl, answer):
-    content = answer["choices"][0]["message"].get("content")
-    if not content or answer["choices"][0].get("finish_reason") != "stop":
+    choice = answer["choices"][0]
+    if not choice["message"].get("content") or choice.get("finish_reason") != "stop":
         return
     with closing(connect()) as db, db:
         db.execute("DELETE FROM cache WHERE expires <= ?", (time.time(),))
-        db.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)",
-                   (key[0], hashlib.sha256(key[1].encode()).hexdigest(), time.time()+ttl,
-                    vector.tobytes(), json.dumps(answer)))
+        db.execute("INSERT OR REPLACE INTO cache(scope,question,expires,embedding,signature,response) VALUES(?,?,?,?,?,?)",
+                   (key[0], hashlib.sha256(" ".join(words(key[1])).encode()).hexdigest(), time.time() + ttl,
+                    vector.tobytes(), json.dumps(signature(key[1])), json.dumps(answer)))
