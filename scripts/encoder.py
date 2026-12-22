@@ -1,6 +1,6 @@
 """Fetch the pinned, quantized MiniLM encoder for team-scoped FAQ lookups."""
-from pathlib import Path
 import os
+from pathlib import Path
 from urllib.request import urlretrieve
 
 REV = "751bff37182d3f1213fa05d7196b954e230abad9"

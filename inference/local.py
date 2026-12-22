@@ -4,9 +4,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / ".local"
@@ -80,7 +80,7 @@ def serve_llama():
         LLAMA, "llama-server", "--model", str(QWEN3), "--alias", "qwen3-1.7b",
         "--host", "127.0.0.1", "--port", "11435", "--threads", "4",
         "--cors-origins", "localhost",
-        "--parallel", "1", "--ctx-size", "4096", "--jinja", "--reasoning", "off",
+        "--parallel", "2", "--ctx-size", "16384", "--jinja", "--reasoning", "off",
         "--chat-template-kwargs", '{"enable_thinking":false}', "--no-ui", "--no-slots",
     )
 
@@ -90,9 +90,9 @@ def serve_ollama():
         OLLAMA_HOST="127.0.0.1:11436",
         OLLAMA_MODELS=str(OLLAMA_MODELS),
         OLLAMA_NO_CLOUD="1",
-        OLLAMA_CONTEXT_LENGTH="4096",
-        OLLAMA_NUM_PARALLEL="1",
-        OLLAMA_KEEP_ALIVE="10m",
+        OLLAMA_CONTEXT_LENGTH="8192",
+        OLLAMA_NUM_PARALLEL="2",
+        OLLAMA_KEEP_ALIVE="-1",
     )
     os.execl(OLLAMA, "ollama", "serve")
 
