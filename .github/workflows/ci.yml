@@ -1,0 +1,36 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: pip install -r requirements-dev.txt -c constraints.txt
+      - run: ruff check .
+      - run: python scripts/encoder.py
+      - run: python -m pytest -q
+  container:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tomato/setup.py
+      - run: docker compose build app
+      - run: docker compose up -d --no-deps redis app
+      - name: Gateway, evaluator hooks and console respond
+        run: |
+          for i in $(seq 60); do curl -fsS localhost:8731/healthz && break || sleep 2; done
+          curl -fsS -X POST localhost:8731/api/eval/team | grep api_key
+          curl -fsS localhost:8731/api/eval/providers | grep providers
+          curl -fsS localhost:8731/ | grep '<div id="root">'
+      - if: failure()
+        run: docker compose logs --no-color

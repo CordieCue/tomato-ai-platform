@@ -1,0 +1,4 @@
+[
+  {"name":"groq","base_url":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-20b","key_env":"GROQ_API_KEY","input_inr":9,"output_inr":45,"quality":0.8,"baseline_ms":400,"timeout_s":30,"max_tokens_field":"max_completion_tokens"},
+  {"name":"gemini","base_url":"https://generativelanguage.googleapis.com/v1beta/openai","model":"gemini-flash-lite-latest","key_env":"GEMINI_API_KEY","input_inr":10,"output_inr":40,"quality":0.75,"baseline_ms":700,"timeout_s":30}
+]

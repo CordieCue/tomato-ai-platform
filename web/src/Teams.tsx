@@ -128,7 +128,7 @@ export function Teams() {
           <td>{currency(team.spent_inr)}<small>of {currency(team.budget_inr)}</small></td>
           <td>{integer(team.spent_tokens)}<small>of {integer(team.token_budget)}</small></td>
           <td>{integer(team.rpm)}</td>
-          <td>{policies[team.policy] || team.policy}<small>{Object.keys(team.routes || {}).length} overrides</small></td>
+          <td>{policies[team.policy] || team.policy}<small>{Object.keys(team.routes || {}).length || 'No'} route overrides</small></td>
           <td><div className="actions"><button onClick={() => setDialog({kind:'keys', id:team.id})}><KeyRound size={14} />
             Keys ({team.keys.filter(k => !k.revoked).length})</button>
             <button onClick={() => setDialog({kind:'edit', id:team.id})}><Settings2 size={14} />Settings</button>

@@ -1,0 +1,4 @@
+[
+  {"name":"llama","base_url":"http://llama:8080/v1","model":"qwen3-1.7b","input_inr":12,"output_inr":48,"quality":0.8,"baseline_ms":1400},
+  {"name":"ollama","base_url":"http://ollama:11434/v1","model":"qwen2.5:1.5b","input_inr":16,"output_inr":64,"quality":0.7,"baseline_ms":1000}
+]

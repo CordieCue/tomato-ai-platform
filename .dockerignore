@@ -1,0 +1,10 @@
+.git
+.env
+.venv
+.runtime
+.hallmark
+inference/.local
+web/node_modules
+web/dist
+**/__pycache__
+*.log

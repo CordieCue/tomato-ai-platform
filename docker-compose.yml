@@ -1,0 +1,35 @@
+# python3 tomato/setup.py && docker compose up --build
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      TOMATO_REDIS_URL: redis://redis:6379/0
+      TOMATO_PROVIDERS: ${TOMATO_PROVIDERS:-providers.docker.json}
+    ports: ["127.0.0.1:8731:8731"]
+    volumes: ["data:/app/.runtime/data"]
+    depends_on: [redis, llama, ollama]
+    restart: unless-stopped
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes: ["redis:/data"]
+    restart: unless-stopped
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: >-
+      -hf unsloth/Qwen3-1.7B-GGUF:Q4_K_M --alias qwen3-1.7b --host 0.0.0.0 --port 8080 --threads 4 --parallel 2
+      --ctx-size 16384 --jinja --reasoning off
+    volumes: ["llama:/root/.cache"]
+    restart: unless-stopped
+  ollama:
+    image: ollama/ollama
+    environment: {OLLAMA_CONTEXT_LENGTH: "8192", OLLAMA_NUM_PARALLEL: "2", OLLAMA_KEEP_ALIVE: "-1"}
+    volumes: ["ollama:/root/.ollama"]
+    restart: unless-stopped
+  ollama-model:
+    image: ollama/ollama
+    environment: {OLLAMA_HOST: "ollama:11434"}
+    entrypoint: ["/bin/sh", "-c", "until ollama pull qwen2.5:1.5b; do sleep 3; done"]
+    depends_on: [ollama]
+volumes: {data: , redis: , llama: , ollama: }
