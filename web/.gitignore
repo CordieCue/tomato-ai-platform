@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.hallmark/
+*.tsbuildinfo
+*.local
+.env*
+playwright-report/
+test-results/
