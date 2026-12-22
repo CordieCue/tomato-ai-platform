@@ -1,4 +1,5 @@
 """Storage shared by the processes on one host. Money is integer micro-INR."""
+import fcntl
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ from dotenv import load_dotenv
 load_dotenv()
 _lock = threading.Lock()
 _ready = set()
+_idle = {}
 MILLION = 1_000_000
 
 SCHEMA = """
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS cache(
  PRIMARY KEY(scope, question)
 );
 CREATE INDEX IF NOT EXISTS cache_ttl ON cache(expires);
+CREATE INDEX IF NOT EXISTS cache_candidates ON cache(scope, signature, expires);
 CREATE TABLE IF NOT EXISTS quality(model TEXT PRIMARY KEY, score REAL);
 CREATE TABLE IF NOT EXISTS experiments(
  id TEXT PRIMARY KEY, kind TEXT NOT NULL, route TEXT NOT NULL, control TEXT NOT NULL, candidate TEXT NOT NULL,
@@ -76,15 +79,34 @@ def primary():
     return "support"
 
 
+class Pooled(sqlite3.Connection):
+    """close() returns the connection to the pool.
+
+    Opening one per operation costs a few milliseconds and, on SQLite 3.51.0 and 3.51.1, deadlocks when many
+    threads open and close the same file (fixed upstream in 3.51.2). scripts/loadtest.py found it at 50 streams.
+    """
+
+    def close(self):
+        if self.in_transaction:
+            self.rollback()
+        _idle.setdefault(self.path, []).append(self)
+
+
 def connect():
     path = Path(os.getenv("TOMATO_DB", ".runtime/data/tomato.db")).resolve()
+    try:
+        return _idle[path].pop()  # list.pop is atomic, so a connection has one user at a time
+    except (KeyError, IndexError):
+        pass
     path.parent.mkdir(exist_ok=True, parents=True)
-    db = sqlite3.connect(path, timeout=5)
-    db.row_factory = sqlite3.Row
+    db = sqlite3.connect(path, timeout=5, factory=Pooled, check_same_thread=False)
+    db.path, db.row_factory = path, sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA synchronous=NORMAL")
     if path not in _ready:
-        with _lock:
+        # Switching a new file to WAL ignores the busy timeout, so workers starting together take turns.
+        with _lock, open(f"{path}.lock", "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
             if path not in _ready:
                 db.executescript(SCHEMA)
                 with db:
@@ -93,6 +115,13 @@ def connect():
                          3600,0.78,'{}',?,0)""", (5000 * MILLION, time.time()))
                 _ready.add(path)
     return db
+
+
+def drain():
+    """Really close every idle connection. Used between tests."""
+    while _idle:
+        for db in _idle.popitem()[1]:
+            sqlite3.Connection.close(db)
 
 
 def period():

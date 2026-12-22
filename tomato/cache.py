@@ -1,9 +1,12 @@
 """Tenant-isolated semantic cache.
 
 Similarity alone cannot decide reuse: "Delhi to Mumbai" and "Mumbai to Delhi" score 0.99, and
-adding "not" barely moves a vector. Embeddings only propose candidates. A cached answer is served
-when its question signature (specific terms, numbers, negation, answer type and direction) also
-agrees. That trades some hits for never knowingly answering a different question.
+adding "not" barely moves a vector. So two checks must agree: the question signature (specific terms,
+numbers, negation, answer type and direction) must be equal, and the embeddings must be at least as
+similar as the team's threshold. That trades some hits for never knowingly answering a different question.
+
+The signature is an indexed equality test, so it runs first. A miss usually costs one indexed read and
+no embedding. New answers are embedded after the caller has been served.
 """
 import hashlib
 import json
@@ -81,10 +84,6 @@ def signature(query):
     }
 
 
-def compatible(a, b):
-    return a == b
-
-
 def scope(team, route, body, redactions):
     """Return (partition, query) or None when the request must not touch the cache."""
     messages = body["messages"]
@@ -108,7 +107,7 @@ class Encoder:
         from tokenizers import Tokenizer
         root = Path(os.getenv("TOMATO_ENCODER_DIR", ".runtime/encoder"))
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = 1  # requests already run in parallel
         opts.inter_op_num_threads = 1
         self.model = ort.InferenceSession(str(root / "model_quantized.onnx"), opts, providers=["CPUExecutionProvider"])
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
@@ -129,30 +128,26 @@ class Encoder:
 
 
 def lookup(encoder, key, threshold):
-    """Return (vector, answer, similarity). Similarity is reported even when verification rejects."""
+    """Return (answer, similarity). Similarity is None when no stored question had the same signature."""
     import numpy as np
     partition, query = key
-    vector = encoder.embed(query)
-    wanted = signature(query)
-    best, answer = 0.0, None
     with closing(connect()) as db:
-        rows = db.execute("""SELECT embedding,response,signature FROM cache WHERE scope=? AND expires>?
-                             ORDER BY expires DESC LIMIT 512""", (partition, time.time())).fetchall()
-    ranked = sorted(((float(np.dot(vector, np.frombuffer(r["embedding"], dtype=np.float32))), i)
-                     for i, r in enumerate(rows)), reverse=True)
-    for similarity, index in ranked:
-        best = max(best, similarity)
-        if similarity < threshold - 1e-6:
-            break
-        if compatible(wanted, json.loads(rows[index]["signature"])):
-            return vector, json.loads(rows[index]["response"]), similarity
-    return vector, answer, best
+        rows = db.execute("""SELECT embedding,response FROM cache WHERE scope=? AND signature=? AND expires>?
+                             ORDER BY expires DESC LIMIT 64""",
+                          (partition, json.dumps(signature(query)), time.time())).fetchall()
+    if not rows:
+        return None, None
+    scores = np.frombuffer(b"".join(r["embedding"] for r in rows), dtype=np.float32).reshape(len(rows), -1) @ encoder.embed(query)
+    best = int(scores.argmax())
+    similarity = float(scores[best])
+    return (json.loads(rows[best]["response"]) if similarity >= threshold - 1e-6 else None), similarity
 
 
-def save(key, vector, ttl, answer):
+def save(encoder, key, ttl, answer):
     choice = answer["choices"][0]
     if not choice["message"].get("content") or choice.get("finish_reason") != "stop":
         return
+    vector = encoder.embed(key[1])
     with closing(connect()) as db, db:
         db.execute("DELETE FROM cache WHERE expires <= ?", (time.time(),))
         db.execute("INSERT OR REPLACE INTO cache(scope,question,expires,embedding,signature,response) VALUES(?,?,?,?,?,?)",

@@ -1,7 +1,8 @@
 """The verifier must reject questions that embeddings consider nearly identical."""
+import numpy as np
 import pytest
 
-from tomato.cache import scope, signature
+from tomato.cache import lookup, save, scope, signature
 
 SAME = [
     ("What is the capital of France?", "Tell me France's capital"),
@@ -59,3 +60,24 @@ def test_ineligible_requests():
     for request in (key(redactions=1), key(temperature=0.7), key(tools=[{}]), key("What is the weather today?"),
                     key(messages=history), key(team={**TEAM, "cache_ttl": 0}), key("Track my order")):
         assert request is None
+
+
+def test_signature_and_similarity_must_both_agree(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOMATO_DB", str(tmp_path / "cache.db"))
+
+    class Encoder:
+        angle, calls = 0.0, 0
+
+        def embed(self, text):
+            self.calls += 1
+            return np.array([np.cos(self.angle), np.sin(self.angle)], dtype=np.float32)
+    encoder = Encoder()
+    save(encoder, key("What is the capital of France?"), 60,
+         {"choices": [{"message": {"content": "Paris"}, "finish_reason": "stop"}]})
+    answer, similarity = lookup(encoder, key("Tell me the capital of France"), 0.9)
+    assert answer["choices"][0]["message"]["content"] == "Paris" and similarity == pytest.approx(1)
+    encoder.angle = 1.0  # same signature, but the embedding disagrees
+    answer, similarity = lookup(encoder, key("Tell me the capital of France"), 0.9)
+    assert answer is None and similarity == pytest.approx(0.54, abs=0.01)
+    calls = encoder.calls
+    assert lookup(encoder, key("What is the capital of Japan?"), 0) == (None, None) and encoder.calls == calls

@@ -32,6 +32,12 @@ def free_port():
         return s.getsockname()[1]
 
 
+@pytest.fixture(autouse=True)
+def fresh_pool():
+    yield
+    db.drain()
+
+
 @pytest.fixture(scope="session")
 def redis_url(tmp_path_factory):
     binary = shutil.which("redis-server") or str(Path(sys.executable).parent / "redis-server")

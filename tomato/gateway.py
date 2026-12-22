@@ -547,11 +547,11 @@ async def chat(request: Request):
             call.preview = " ".join((guard.message_text(body["messages"], ("user",)) or [""])[-1].split())[:200]
         await apply_prompt(call, body)
 
-        key = vector = None
+        key = None
         if encoder and not (call.pinned or call.chaos):
             key = cache.scope(team, call.route, body, call.redactions)
         if key:
-            vector, answer, call.similarity = await asyncio.to_thread(cache.lookup, encoder, key, team["cache_threshold"])
+            answer, call.similarity = await asyncio.to_thread(cache.lookup, encoder, key, team["cache_threshold"])
             call.cache = "hit" if answer else "miss"
             if answer:
                 return respond(call, body, {
@@ -564,7 +564,7 @@ async def chat(request: Request):
             # A fallback answer is not what this route's policy chose, so do not keep serving it from cache.
             if key and not call.fallback:
                 gw.background(asyncio.to_thread(
-                    cache.save, key, vector, team["cache_ttl"], {**answer, "model": call.provider.model}))
+                    cache.save, encoder, key, team["cache_ttl"], {**answer, "model": call.provider.model}))
             if test and not call.pinned:
                 gw.background(shadow_call(call, body, limit, test, answer))
 

@@ -1,3 +1,4 @@
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -27,3 +28,27 @@ def test_two_keys_race_for_last_reservation(tmp_path, monkeypatch):
     with closing(db.connect()) as conn:
         assert tuple(conn.execute("SELECT tokens,amount,status FROM ledger").fetchone())==(43,50,'settled')
     assert attempt(teams[1])
+
+
+def test_many_threads_share_the_database_without_deadlock(tmp_path, monkeypatch):
+    """Regression: SQLite 3.51.0 and 3.51.1 hang when threads keep opening and closing one file."""
+    monkeypatch.setenv("TOMATO_DB", str(tmp_path / "busy.db"))
+    done = []
+
+    def work():
+        for i in range(400):
+            with closing(db.connect()) as sql, sql:
+                if i % 3:
+                    sql.execute("SELECT count(*) FROM ledger").fetchone()
+                else:
+                    sql.execute("BEGIN IMMEDIATE")
+                    sql.execute("UPDATE teams SET rpm=rpm+1 WHERE id='support'")
+        done.append(1)
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert len(done) == 16
+    with closing(db.connect()) as sql:
+        assert sql.execute("SELECT rpm FROM teams WHERE id='support'").fetchone()[0] == 300 + 16 * 134
