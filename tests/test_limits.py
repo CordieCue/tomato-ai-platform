@@ -1,8 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
-import pytest
-
 from tomato import db, limits
 from tomato.settings import Provider
 

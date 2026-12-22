@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, closing
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from . import agent, db, prompts
 
