@@ -19,8 +19,13 @@ def main():
     invocation = output("systemctl", "--user", "show", "-p", "InvocationID", "--value", UNIT)
     if not re.fullmatch(r"[0-9a-f]{32}", invocation):
         return
-    line = output("journalctl", "--user", "_SYSTEMD_INVOCATION_ID=" + invocation, "-o", "cat",
-                  "--grep=run.localhost.tunnel.registered", "-n", "1", "--quiet", "--no-pager")
+    result = subprocess.run(["journalctl", "--user", "_SYSTEMD_INVOCATION_ID=" + invocation, "-o", "cat",
+                             "--grep=run.localhost.tunnel.registered", "-n", "1", "--quiet", "--no-pager"],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode == 1 and not result.stderr.strip():
+        return  # The SSH connection has not registered an address yet.
+    result.check_returncode()
+    line = result.stdout.strip()
     if not line.startswith("{"):
         return
     event = json.loads(line)
