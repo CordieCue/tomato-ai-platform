@@ -62,3 +62,6 @@ pick('form').addEventListener('submit', async event => {
     pick('#status').textContent = error.message || 'Connection failed. Try again.';
   } finally { button.disabled = false; }
 });
+
+// Keep form submission disabled until its JavaScript handler is ready.
+pick('button').disabled = false;
