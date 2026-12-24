@@ -41,6 +41,24 @@ def build_payload(body, provider, limit):
     return payload
 
 
+def verified_usage(value):
+    # Missing or inconsistent meter readings leave the attempt pending.
+    if not isinstance(value, dict):
+        return None
+    inputs, outputs = value.get("prompt_tokens"), value.get("completion_tokens")
+    if any(type(n) is not int or n < 0 for n in (inputs, outputs)):
+        return None
+    details = value.get("prompt_tokens_details")
+    if details is None:
+        details = {}
+    if not isinstance(details, dict):
+        return None
+    cached = details.get("cached_tokens", 0)
+    if type(cached) is not int or not 0 <= cached <= inputs:
+        return None
+    return {**value, "total_tokens": inputs + outputs}
+
+
 class Stream:
     def __init__(self, client, provider, payload):
         self.client, self.provider, self.payload = client, provider, payload
@@ -64,6 +82,8 @@ class Stream:
                 continue
             data = line[5:].strip()
             if data == b"[DONE]":
+                if not self.finish:
+                    raise UpstreamError("stream_truncated", sent=True)
                 self.done = True
                 return
             try:
@@ -73,7 +93,7 @@ class Stream:
             if not isinstance(chunk, dict) or chunk.get("error"):
                 raise UpstreamError("stream_error", sent=True)
             if chunk.get("usage"):
-                self.usage = chunk["usage"]
+                self.usage = verified_usage(chunk["usage"])
             for choice in chunk.get("choices") or []:
                 self.finish = choice.get("finish_reason") or self.finish
             yield chunk

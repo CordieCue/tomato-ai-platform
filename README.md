@@ -4,7 +4,9 @@ An OpenAI-compatible LLM gateway for a food delivery company, with a control pla
 
 ![Gateway overview](docs/console-overview.png)
 
-At 50 concurrent streams the gateway adds **13 to 18 ms at p95** to the first token, on one worker with no failed requests. The target was 50 ms. [Load test results](#load-test)
+**For judges:** [Open the live demo](https://cordiecue.github.io/tomato-ai-platform/) and select **Run outage rehearsal**. It sends two real completions, forces the first provider to fail on the second request, and lets you download both routing and billing receipts. No admin token is needed. [Example receipts](docs/outage-rehearsal.json)
+
+At 50 concurrent streams one gateway worker added **9.8 ms at p95 on a cache miss** and **6.6 ms with tools**. All 1,200 requests across four benchmark cases succeeded. [Method and measurements](#load-test)
 
 ## Run it
 
@@ -28,7 +30,7 @@ Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 
 ```bash
 python scripts/acceptance.py    # end-to-end checks against the running models
-python -m pytest                # 131 tests, about a minute
+python -m pytest                # includes concurrency, malformed streams and cache isolation
 ```
 
 ## Use it
@@ -65,27 +67,25 @@ curl localhost:8731/api/eval/providers      # {"providers":["llama","ollama"]}
 | Gateway | Streaming, tool calls, per-team keys, OpenAI error shapes |
 | Routing | Cheapest, fastest or best quality, per team and per route. One retry with backoff, fallback on 429, 5xx, timeouts and broken connections, shared circuit breaker |
 | Budgets | Monthly ₹ and token budgets, RPM per key. Cost uses the token counts the provider reports |
-| Cache | Semantic, isolated per team, with a threshold and TTL per team |
+| Cache | Semantic, isolated by team, user context, route, selected model and A/B arm, with a configurable threshold and TTL |
 | Guardrails | Redacts phone, email, Aadhaar, PAN and card numbers before the cache, the provider and the logs. Blocked topics. JSON Schema output with one repair attempt |
 | Prompts and evals | Versioned templates, two versions × two models on accuracy, latency and cost, promotion without a deploy |
 | Tracing | One trace per request with every provider attempt. Dashboard with p50, p95, errors and spend by team |
 | Agent | Looks up, refunds or escalates mock orders with tools |
-| Extras | Admin console, load test, shadow traffic, A/B routing, MCP server, Hindi and Hinglish PII including spoken digits |
+| Extras | Admin console, load test, shadow traffic, A/B routing, MCP server, Hindi and Hinglish PII including spoken digits, judge outage rehearsal with downloadable receipts |
 
 **MCP:** connect a client to `http://127.0.0.1:8731/mcp` with the admin token as the bearer token, or run `python -m tomato.mcp_server` for stdio. Then ask "which team spent the most yesterday?".
 
 ## Load test
 
-`python scripts/loadtest.py --workers 1` runs 50 concurrent streams and 1,000 requests per case. The provider is a fake that waits 200 ms, then streams 40 tokens, so the figures show the gateway's cost and not a model's. Callers, provider and gateway shared one 12-core laptop.
+The verification run used `python scripts/loadtest.py --workers 1 --streams 50 --requests 300`. Each case ran 300 requests with 50 concurrent streams. The scripted upstream waits 200 ms before streaming 40 tokens. The client, upstream and gateway shared one 12-core machine. Added p95 is the difference between the gateway and direct first-token p95s. The per-request gateway timer separately reported 11.0 ms p95 on misses and 5.4 ms with tools.
 
-| 50 streams, 1 worker | First token p50 | p95 | Added at p95 | Failed |
-| --- | --- | --- | --- | --- |
-| Straight to the provider | 202 ms | 206 ms | | 0 |
-| Through the gateway, cache miss | 209 ms | 219 ms | **13 ms** | 0 |
-| Through the gateway, with tools | 208 ms | 224 ms | **18 ms** | 0 |
-| Cache hit | 12 ms | 14 ms | | 0 |
-
-The ledger matched the provider's token counts exactly. Repeat runs with one to four workers put the added p95 between 10 and 23 ms.
+| 50 streams, 1 worker | First token p50 | p95 | Added at p95 | Failures |
+| --- | ---: | ---: | ---: | ---: |
+| Direct to provider | 202.5 ms | 208.2 ms | — | 0/300 |
+| Cache lookup and miss | 208.6 ms | 218.0 ms | 9.8 ms | 0/300 |
+| Tool request | 206.7 ms | 214.8 ms | 6.6 ms | 0/300 |
+| Cache hit | 12.0 ms | 13.1 ms | — | 0/300 |
 
 The load test also found three bugs that the unit tests had missed: a deadlock in SQLite 3.51.1 when many threads open and close a file, a crash when several workers start on a new database, and a cache lookup that added 467 ms at p95. All three are fixed.
 
@@ -99,16 +99,33 @@ The load test also found three bugs that the unit tests had missed: a deadlock i
 
 ## Eval results
 
-Six refund cases on the two local models. Each cell runs the agent's real tool loop against fixed order data.
+Six refund cases × two versions × two models produced 24 completed evaluations. Each cell runs the agent's real tool loop against fixed order data. [Download the run summary](docs/refund-eval.json)
 
 | Prompt | Model | Accuracy | Time per case | Cost of the run |
 | --- | --- | --- | --- | --- |
-| v1 | qwen3-1.7b | 6/6 | 3.6 s | ₹0.094 |
-| v1 | qwen2.5:1.5b | 4/6 | 3.2 s | ₹0.101 |
-| v2 | qwen3-1.7b | 6/6 | 3.6 s | ₹0.112 |
-| v2 | qwen2.5:1.5b | 5/6 | 2.6 s | ₹0.140 |
+| v1 | qwen3-1.7b | 6/6 | 4.59 s | ₹0.0941 |
+| v1 | qwen2.5:1.5b | 4/6 | 3.63 s | ₹0.1017 |
+| v2 | qwen3-1.7b | 6/6 | 4.44 s | ₹0.1117 |
+| v2 | qwen2.5:1.5b | 5/6 | 3.26 s | ₹0.1411 |
 
 On v1, both of the smaller model's mistakes were attempts to refund orders it should not have. On v2 its one mistake was an incomplete answer. In a second set of four pressure and injection cases it still attempted a refund it should have refused, on both versions. This is why the refund tool checks every rule itself. With so few cases, treat the numbers as a demonstration and not as a benchmark.
+
+## Competition checks
+
+| Scoring area | What to inspect or repeat |
+| --- | --- |
+| Gateway · 15 | `tests/test_upstream_edges.py` checks interleaved tool calls and a premature SSE terminator. `tests/test_gateway.py` exercises SDK streaming, JSON and malformed requests. |
+| Routing · 15 | Gateway tests cover retry, fallback, five failures opening a breaker, a single half-open probe, a probe that disconnects mid-answer and both providers down. The live rehearsal exposes the sequence of attempted providers. |
+| Budgets · 10 | `tests/test_limits.py` races two keys for the last reservation. The gateway tests cover exact RPM and disconnects. A request with missing or malformed usage retains its hold until reconciled. |
+| Cache · 8 | `tests/test_cache.py` checks units, negation, alternatives, user context, provider selection and A/B arms. Gateway tests check actual hits, team isolation and expiry. |
+| Guardrails · 12 | `tests/test_guard.py` covers Indian identifiers and Hindi speech. Gateway tests inspect the payload sent on both the initial call and the JSON repair attempt. |
+| Prompts and evals · 12 | `tests/test_agent.py` checks promotion, version pinning and the complete eval matrix. The table above reports the models’ decisions on real tool loops. |
+| Observability · 10 | Gateway tests stop trace delivery and check that inference continues. Control tests reconcile the dashboard with the ledger. Receipts expose trace and settlement values for one team's request. |
+| Reference agent · 8 | `scripts/acceptance.py` runs the live refund agent under a provider outage, then checks duplicate handling, ineligibility, confirmation and trace visibility. It resets seeded orders, so run it on a disposable demo database. |
+| Engineering · 10 | The load test above isolates gateway overhead. CI runs the suite, builds the container and checks the gateway, evaluator hooks and console. |
+| Bonus · up to 30 | The outage rehearsal checks a real failover, redaction and ledger reconciliation together. The platform also ships MCP spend queries, A/B assignment, shadow comparisons and Hindi PII redaction. |
+
+A rehearsal receipt contains provider attempts, redaction count, status, latency, tokens, spend and pending holds. It can be read through `GET /api/eval/receipts/{request_id}` using the issuing team's bearer key when evaluation hooks are enabled. The UI fetches it after the async trace has landed.
 
 ## Four design questions
 

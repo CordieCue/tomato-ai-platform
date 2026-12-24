@@ -1,0 +1,45 @@
+{
+  "id": "1d6887c8f635411bbc35a1b023f5e095",
+  "dataset": "refund-v1",
+  "status": "completed",
+  "total": 24,
+  "completed": 24,
+  "results": [
+    {
+      "version": 1,
+      "model": "qwen2.5:1.5b",
+      "samples": 6,
+      "accuracy": 0.6666666666666666,
+      "latency_ms": 3629.9,
+      "cost_inr": 0.101728,
+      "errors": 0
+    },
+    {
+      "version": 1,
+      "model": "qwen3-1.7b",
+      "samples": 6,
+      "accuracy": 1.0,
+      "latency_ms": 4585.36,
+      "cost_inr": 0.094068,
+      "errors": 0
+    },
+    {
+      "version": 2,
+      "model": "qwen2.5:1.5b",
+      "samples": 6,
+      "accuracy": 0.8333333333333334,
+      "latency_ms": 3255.26,
+      "cost_inr": 0.141088,
+      "errors": 0
+    },
+    {
+      "version": 2,
+      "model": "qwen3-1.7b",
+      "samples": 6,
+      "accuracy": 1.0,
+      "latency_ms": 4440.56,
+      "cost_inr": 0.11166,
+      "errors": 0
+    }
+  ]
+}

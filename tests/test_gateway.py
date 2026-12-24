@@ -374,3 +374,50 @@ def test_shadow_runs_after_the_reply_and_reports(platform):
     assert "9876543210" not in json.dumps(platform.providers.calls("beta"))
     report = platform.admin("GET", "/api/experiments").json()["experiments"][0]["report"]
     assert report["samples"] == 1 and report["errors"] == 0 and report["same_action_rate"] == 1
+
+
+@pytest.mark.parametrize("fields", [
+    {"stream": "false"}, {"stream_options": {"include_usage": "false"}},
+    {"tools": {}}, {"messages": [{"role": [], "content": "hello"}]}, {"n": True},
+])
+def test_invalid_wire_types_do_not_dispatch(platform, fields):
+    response = platform.chat(platform.team(), **fields)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert platform.providers.seen == []
+
+
+def test_schema_repair_sanitizes_new_model_content(platform):
+    platform.providers.script["alpha"].extend(["Contact dana@example.org", '{"ok":true}'])
+    result = platform.chat(platform.team(), "data: email dana@example.org", response_format=SCHEMA)
+    assert result.status_code == 200
+    assert all("dana@example.org" not in json.dumps(body) for body in platform.providers.calls())
+    assert "dana@example.org" not in platform.traces()[-1]["preview"]
+
+
+def test_rehearsal_receipt_is_scoped_and_reconciled(platform):
+    key = platform.team()
+    reply = platform.chat(key, "Synthetic email dana@example.org", headers={"X-Tomato-Chaos": "fail-provider=alpha"})
+    uri = "/api/eval/receipts/" + reply.headers["x-request-id"]
+    assert platform.http.get(uri).status_code == 401
+    platform.traces()
+    assert platform.http.get(uri, headers={"Authorization": "Bearer " + platform.team()}).status_code == 404
+    receipt = platform.http.get(uri, headers={"Authorization": "Bearer " + key}).json()
+    assert receipt["settled_tokens"] == reply.json()["usage"]["total_tokens"]
+    assert receipt["settled_inr"] == receipt["cost_inr"] > 0
+    assert receipt["pending_attempts"] == 0 and receipt["redactions"] == 1
+    assert receipt["fallback"] and receipt["attempts"][0]["status"] == "chaos_injected"
+    assert "preview" not in receipt
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_partial_half_open_probe_reopens_with_previous_cooldown(platform, stream):
+    platform.redis.hset("cb:alpha", mapping={"open_until": 1, "cooldown": 40})
+    platform.providers.script["alpha"].append("die_midway")
+    response = platform.chat(platform.team(), stream=stream)
+    if stream:
+        assert "[DONE]" not in events(response)
+    else:
+        assert response.headers["x-tomato-provider"] == "beta"
+    assert platform.http.get("/healthz").json()["circuits"]["alpha"] == "open"
+    assert int(platform.redis.hget("cb:alpha", "cooldown")) == 80

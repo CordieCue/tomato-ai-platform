@@ -65,3 +65,56 @@ pick('form').addEventListener('submit', async event => {
 
 // Keep form submission disabled until its JavaScript handler is ready.
 pick('button').disabled = false;
+
+async function readReceipt(id, authorization) {
+  for (let i = 0; i < 12; i++) {
+    const response = await fetch('/api/eval/receipts/' + encodeURIComponent(id), {headers:{Authorization:authorization}});
+    if (response.ok) return response.json();
+    if (response.status !== 404) throw new Error('Receipt lookup failed (HTTP ' + response.status + ')');
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  throw new Error('Trace has not arrived. Request ' + id);
+}
+
+async function trial(authorization, outage, model = 'auto') {
+  const headers = {Authorization:authorization, 'Content-Type':'application/json'};
+  if (outage) headers['X-Tomato-Chaos'] = 'fail-provider=' + outage;
+  const response = await checked('/v1/chat/completions', {
+    method:'POST', headers, body:JSON.stringify({model, temperature:0.2, max_tokens:48,
+      messages:[{role:'user',content:'In one sentence, acknowledge a late delivery. Synthetic customer email is test@example.org.'}]})
+  });
+  const reply = await response.json();
+  const receipt = await readReceipt(response.headers.get('x-request-id'), authorization);
+  return {outage, reported_tokens:reply.usage?.total_tokens, receipt};
+}
+
+pick('#drill').addEventListener('click', async () => {
+  const button = pick('#drill'), status = pick('#drill-status'), result = pick('#drill-result'), download = pick('#download');
+  button.disabled = true;
+  result.hidden = download.hidden = true;
+  if (download.href) URL.revokeObjectURL(download.href);
+  try {
+    status.textContent = 'Running the baseline and waiting for its trace…';
+    const team = await checked('/api/eval/team', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rpm:4,budget_inr:2})});
+    const authorization = 'Bearer ' + (await team.json()).api_key;
+    const baseline = await trial(authorization);
+    status.textContent = 'Simulating an outage of ' + baseline.receipt.provider + '…';
+    const alternate = await trial(authorization, baseline.receipt.provider, baseline.receipt.model);
+    const runs = [baseline, alternate];
+    const verified = alternate.receipt.provider !== baseline.receipt.provider && alternate.receipt.fallback &&
+      alternate.receipt.attempts.some(a => a.provider === baseline.receipt.provider && a.status === 'chaos_injected') &&
+      runs.every(r => r.receipt.redactions > 0 && r.receipt.status === 200 && r.reported_tokens > 0 &&
+        r.receipt.pending_attempts === 0 && r.receipt.settled_tokens === r.reported_tokens &&
+        Math.abs(r.receipt.settled_inr - r.receipt.cost_inr) < 0.000001);
+    result.textContent = runs.map((r,i) => (i ? 'Outage' : 'Baseline') + ' · ' +
+      r.receipt.attempts.map(a => a.provider + ' (' + a.status + ')').join(' → ') + '\n' +
+      r.reported_tokens + ' reported / ' + r.receipt.settled_tokens + ' settled tokens · ₹' +
+      r.receipt.settled_inr + ' · ' + r.receipt.redactions + ' redaction(s)').join('\n\n');
+    status.textContent = verified ? 'Verified failover, redaction and accounting.' : 'Review the receipts. One or more checks differed.';
+    download.href = URL.createObjectURL(new Blob([JSON.stringify({verified,runs},null,2)],{type:'application/json'}));
+    result.hidden = download.hidden = false;
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
+});
+pick('#drill').disabled = false;

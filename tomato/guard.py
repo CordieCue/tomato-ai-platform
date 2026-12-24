@@ -62,10 +62,18 @@ def sanitize(value):
     def clean(item):
         nonlocal count
         if isinstance(item, dict):
+            image = item.get("image_url")
+            if item.get("type") == "image_url" and isinstance(image, dict):
+                url = image.get("url")
+                if isinstance(url, str) and re.fullmatch(r"data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*", url, re.I):
+                    # Binary image bytes have no text fields. Redact any sibling metadata normally.
+                    part = {k: clean(v) for k, v in item.items() if k != "image_url"}
+                    part["image_url"] = {k: (v if k == "url" else clean(v)) for k, v in image.items()}
+                    return part
             return {k: clean(v) for k, v in item.items()}
         if isinstance(item, list):
             return [clean(v) for v in item]
-        if not isinstance(item, str) or item.startswith("data:"):
+        if not isinstance(item, str):
             return item
         text, matches = redact(item)
         count += matches

@@ -63,3 +63,12 @@ def test_schema():
     fenced = reply("```json\n7\n```")
     assert validation_error(validator, fenced) is None and json.loads(fenced["choices"][0]["message"]["content"]) == 7
     assert schema_validator({"response_format": {"type": "text"}}) is None
+
+
+def test_text_and_inline_image_are_treated_separately():
+    url = "data:image/png;base64,123456789012"
+    parts = [{"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
+             {"type": "text", "text": "data: call 9876543210"}]
+    safe, count = sanitize(parts)
+    assert count == 1 and safe[1]["text"] == "data: call [PHONE]"
+    assert safe[0] == parts[0]

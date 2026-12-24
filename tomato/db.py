@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS balances(
  PRIMARY KEY(team_id, period)
 );
 CREATE INDEX IF NOT EXISTS team_ledger ON ledger(team_id, period, status);
+CREATE INDEX IF NOT EXISTS ledger_request ON ledger(request_id, team_id);
 CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
 CREATE TABLE IF NOT EXISTS traces(
  id TEXT PRIMARY KEY, team_id TEXT, run_id TEXT, at REAL, route TEXT,

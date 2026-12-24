@@ -16,5 +16,10 @@ small{display:block;overflow-wrap:anywhere}a{color:#922817}footer{margin-top:2re
 <form><label for="prompt">Prompt</label><textarea id="prompt" rows="3" maxlength="1200" required>In one sentence, explain how a food delivery app can help a customer with a late order.</textarea>
 <fieldset><label><input type="checkbox" id="chaos"> Simulate a primary provider outage for this request</label></fieldset>
 <button type="submit" disabled>Run request</button></form><p id="status" role="status"></p><pre id="answer" aria-label="Model response"></pre><small id="meta"></small>
+<section aria-labelledby="drill-heading"><h2 id="drill-heading">Outage rehearsal</h2>
+<p>Send the same synthetic support case twice. The second request simulates an outage of the provider that answered the first. Inspect the stored routing decisions and compare reported tokens with settled charges.</p>
+<button type="button" id="drill" disabled>Run outage rehearsal</button>
+<p id="drill-status" role="status"></p><pre id="drill-result" hidden></pre>
+<a id="download" hidden download="tomato-outage-receipts.json">Download evidence as JSON</a></section>
 <footer><a href="/">Admin console</a> · <a href="/api/eval/providers">Provider list</a> · <a href="https://github.com/CordieCue/tomato-ai-platform">Repository</a></footer>
 </main><script src="/judges.js" defer></script></html>

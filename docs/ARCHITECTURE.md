@@ -30,8 +30,8 @@ Dotted lines are asynchronous. The gateway is the only public port and forwards 
 2. **Rate limit** with a sliding 60-second window in Redis.
 3. **Redact** personal data in every string, including tool arguments. Nothing after this step sees the original.
 4. **Check blocked topics** and render a registry prompt if one is named.
-5. **Look in the cache.** The question signature is an indexed equality test, so a miss usually needs no embedding.
-6. **Rank providers** by the route's policy, or by a running A/B test.
+5. **Rank providers** by the route's policy or a running A/B test.
+6. **Look in the cache** for the selected provider, model and experiment arm. The question signature is an indexed equality test, so a miss usually needs no embedding.
 7. **Reserve budget** for the largest possible cost in one transaction, so parallel requests cannot overspend.
 8. **Call the provider.** The gateway always streams from it, even for JSON callers.
 9. **Settle** with the token counts the provider reports, then finish the reply.

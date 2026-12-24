@@ -1,6 +1,6 @@
 """Data plane. Everything in chat() is the hot path. It ends when the last byte is sent and settled.
 
-auth -> RPM -> redact -> topic policy -> prompt -> cache -> route -> reserve -> provider -> settle
+auth -> RPM -> redact -> topic policy -> prompt -> route -> cache -> reserve -> provider -> settle
 Traces, shadow calls, dashboards and evals happen after or beside it and can fail without a caller noticing.
 """
 import asyncio
@@ -131,6 +131,7 @@ class Call:
         # Evaluation cells must measure the model they name: no fallback, cache or experiments.
         self.pinned = hmac.compare_digest(header("x-tomato-internal", "").encode(), db.internal_token().encode())
         self.team, self.provider, self.attempts = None, None, []
+        self.provider_gate = "closed"
         self.cache, self.similarity, self.variant, self.preview = "bypass", None, "", None
         self.redactions = self.inputs = self.outputs = 0
         self.cost, self.upstream_ms, self.ttft_ms, self.overhead_ms = 0.0, 0.0, None, None
@@ -199,18 +200,23 @@ def check_body(body):
     if not isinstance(messages, list) or not messages:
         raise invalid("messages must be a non-empty array")
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in ROLES:
+        if not isinstance(message, dict) or not isinstance(message.get("role"), str) or message["role"] not in ROLES:
             raise invalid("Each message needs a supported role")
         if not isinstance(message.get("content"), (str, list, type(None))):
             raise invalid("Message content must be a string or an array of parts")
-    if body.get("n") not in (None, 1):
+    if body.get("n") is not None and (type(body["n"]) is not int or body["n"] != 1):
         raise invalid("n must be 1", "unsupported_parameter")
     if not isinstance(body.get("model", "auto"), str):
         raise invalid("model must be a string")
-    if not isinstance(body.get("tools") or [], list):
+    if body.get("stream") is not None and type(body["stream"]) is not bool:
+        raise invalid("stream must be a boolean")
+    if body.get("tools") is not None and not isinstance(body["tools"], list):
         raise invalid("tools must be an array")
-    if not isinstance(body.get("stream_options") or {}, dict):
+    if body.get("stream_options") is not None and not isinstance(body["stream_options"], dict):
         raise invalid("stream_options must be an object")
+    options = body.get("stream_options") or {}
+    if "include_usage" in options and type(options["include_usage"]) is not bool:
+        raise invalid("include_usage must be a boolean")
     limit = next((body[k] for k in ("max_completion_tokens", "max_tokens") if body.get(k) is not None),
                  settings.DEFAULT_OUTPUT)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -320,8 +326,9 @@ async def dispatch(call, body, limit, order, *, collect):
             stream, started = Stream(gw.client, provider, payload), time.monotonic()
             try:
                 await stream.open()
-                await gw.breaker.success(provider.name, gate, stream.wait_ms)
                 answer = await stream.collect() if collect else None
+                if collect or gate == "closed":
+                    await gw.breaker.success(provider.name, gate, stream.wait_ms)
             except UpstreamError as exc:
                 call.upstream_ms += (time.monotonic() - started) * 1000
                 record(exc.status, started)
@@ -349,6 +356,7 @@ async def dispatch(call, body, limit, order, *, collect):
                 await asyncio.shield(gw.breaker.abandon(provider.name, gate))
                 raise
             call.provider = provider
+            call.provider_gate = gate
             record("ok", started)
             if collect:
                 call.ttft_ms = call.ttft_ms or (started - call.started) * 1000 + stream.wait_ms
@@ -427,6 +435,8 @@ async def relay(call, body, stream, hold, after):
                                 **({"logprobs": choice["logprobs"]} if choice.get("logprobs") else {})})
             if choices:
                 yield frame({**base, "choices": choices})
+        if call.provider_gate == "half_open":
+            await gw.breaker.success(call.provider.name, call.provider_gate, stream.wait_ms)
         # Settle before the terminator, so a caller that saw [DONE] also sees its spend.
         settled, hold = hold, None
         await asyncio.to_thread(settle, call, settled, stream, True)
@@ -437,12 +447,14 @@ async def relay(call, body, stream, hold, after):
     except UpstreamError as exc:
         status, error = 502, str(exc.status)
         call.attempts[-1]["status"] = error
-        await gw.breaker.failure(call.provider.name, "closed", call.id)
+        await gw.breaker.failure(call.provider.name, call.provider_gate, call.id)
         yield frame({"error": {"message": "The provider stream was interrupted", "type": "server_error",
                                "param": None, "code": "upstream_interrupted"}})
     finally:
         if hold:
             settle(call, hold, stream, True)
+        if status == 499 and call.provider_gate == "half_open":
+            await asyncio.shield(gw.breaker.abandon(call.provider.name, call.provider_gate))
         call.finish(status, error)
         if status == 200:
             after({"choices": [{"index": 0, "finish_reason": stream.finish or "stop",
@@ -510,6 +522,8 @@ async def structured(call, body, limit, order, validator):
         {"role": "user", "content": "That reply failed validation. " + problem +
          " Return only corrected JSON that satisfies the schema: " +
          json.dumps(validator.schema, ensure_ascii=False)[:4000]}]}
+    repair, count = guard.sanitize(repair)
+    call.redactions += count
     first_attempts = call.attempts
     call.attempts = []
     try:
@@ -547,18 +561,18 @@ async def chat(request: Request):
             call.preview = " ".join((guard.message_text(body["messages"], ("user",)) or [""])[-1].split())[:200]
         await apply_prompt(call, body)
 
+        order, test = await plan(call, body, limit)
         key = None
         if encoder and not (call.pinned or call.chaos):
-            key = cache.scope(team, call.route, body, call.redactions)
+            key = cache.scope(team, call.route, body, call.redactions, (order[0].name, order[0].model), call.variant)
         if key:
             answer, call.similarity = await asyncio.to_thread(cache.lookup, encoder, key, team["cache_threshold"])
             call.cache = "hit" if answer else "miss"
             if answer:
+                call.provider = order[0]
                 return respond(call, body, {
                     **envelope(call, answer["model"]), "object": "chat.completion", "choices": answer["choices"],
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
-
-        order, test = await plan(call, body, limit)
 
         def after(answer):
             # A fallback answer is not what this route's policy chose, so do not keep serving it from cache.

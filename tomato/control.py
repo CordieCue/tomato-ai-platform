@@ -197,6 +197,31 @@ async def eval_team(request: Request):
     return {"api_key": await asyncio.to_thread(create)}
 
 
+@hooks.get("/receipts/{request_id}", dependencies=[Depends(require_hooks)])
+def receipt(request_id: str, authorization: str = Header(default="")):
+    """A team can inspect its own routing evidence without an admin token or prompt content."""
+    scheme, _, key = authorization.partition(" ")
+    team = db.authenticate(key.strip()) if scheme.lower() == "bearer" and key else None
+    if not team:
+        raise HTTPException(401, "Team API key required")
+    with closing(db.connect()) as sql:
+        row = sql.execute("""SELECT id, provider, model, status, fallback, attempts, input_tokens,
+            output_tokens, cost_inr, latency_ms, redactions, cache FROM traces WHERE id=? AND team_id=?""",
+                          (request_id, team["id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Receipt unavailable")
+        ledger = sql.execute("""SELECT status, tokens, amount FROM ledger WHERE request_id=? AND team_id=?""",
+                             (request_id, team["id"])).fetchall()
+    result = dict(row)
+    result["attempts"] = json.loads(row["attempts"])
+    result["fallback"] = bool(row["fallback"])
+    result["pending_attempts"] = sum(entry["status"] == "pending" for entry in ledger)
+    settled = [entry for entry in ledger if entry["status"] == "settled"]
+    result["settled_tokens"] = sum(entry["tokens"] for entry in settled)
+    result["settled_inr"] = sum(entry["amount"] for entry in settled) / db.MILLION
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @hooks.get("/providers", dependencies=[Depends(require_hooks)])
 def eval_providers():
     return {"providers": [p.name for p in settings.providers()]}

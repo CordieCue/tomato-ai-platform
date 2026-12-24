@@ -1,0 +1,66 @@
+{
+  "verified": true,
+  "runs": [
+    {
+      "reported_tokens": 46,
+      "receipt": {
+        "id": "bade1f9c08a44a6eac0fbfdd0bb25845",
+        "provider": "llama",
+        "model": "qwen3-1.7b",
+        "status": 200,
+        "fallback": false,
+        "attempts": [
+          {
+            "provider": "llama",
+            "model": "qwen3-1.7b",
+            "status": "ok",
+            "latency_ms": 1243.89
+          }
+        ],
+        "input_tokens": 28,
+        "output_tokens": 18,
+        "cost_inr": 0.0012,
+        "latency_ms": 1259.17,
+        "redactions": 1,
+        "cache": "bypass",
+        "pending_attempts": 0,
+        "settled_tokens": 46,
+        "settled_inr": 0.0012
+      }
+    },
+    {
+      "outage": "llama",
+      "reported_tokens": 63,
+      "receipt": {
+        "id": "3ac1ca5e9c564183aa7dc0d0155c080f",
+        "provider": "ollama",
+        "model": "qwen2.5:1.5b",
+        "status": 200,
+        "fallback": true,
+        "attempts": [
+          {
+            "provider": "llama",
+            "model": "qwen3-1.7b",
+            "status": "chaos_injected",
+            "latency_ms": 0
+          },
+          {
+            "provider": "ollama",
+            "model": "qwen2.5:1.5b",
+            "status": "ok",
+            "latency_ms": 4339.16
+          }
+        ],
+        "input_tokens": 45,
+        "output_tokens": 18,
+        "cost_inr": 0.001872,
+        "latency_ms": 4343.81,
+        "redactions": 1,
+        "cache": "bypass",
+        "pending_attempts": 0,
+        "settled_tokens": 63,
+        "settled_inr": 0.001872
+      }
+    }
+  ]
+}

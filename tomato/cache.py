@@ -79,12 +79,12 @@ def signature(query):
     return {
         "terms": specific if directed or len(set(specific)) > 2 else sorted(set(specific)),
         "links": links,
-        "negated": sum(w in NEGATIONS for w in tokens) % 2,
+        "qualifiers": [w for w in tokens if w in NEGATIONS or w in {"and", "or", "hour", "hours", "day", "days"}],
         "kind": kind,
     }
 
 
-def scope(team, route, body, redactions):
+def scope(team, route, body, redactions, selected_provider=None, variant=None):
     """Return (partition, query) or None when the request must not touch the cache."""
     messages = body["messages"]
     if (redactions or not team["cache_ttl"] or set(body) - PARAMS or body.get("temperature") not in (None, 0)
@@ -97,7 +97,7 @@ def scope(team, route, body, redactions):
         return None
     partition = [team["id"], route, body.get("model"), team["policy"], team["routes"].get(route), messages[:-1],
                  body.get("max_completion_tokens", body.get("max_tokens")), body.get("top_p"), body.get("seed"),
-                 ENCODER_VERSION]
+                 ENCODER_VERSION, selected_provider, variant, body.get("user"), team["cache_ttl"]]
     return hashlib.sha256(json.dumps(partition, sort_keys=True).encode()).hexdigest(), query
 
 

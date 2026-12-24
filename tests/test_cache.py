@@ -81,3 +81,24 @@ def test_signature_and_similarity_must_both_agree(tmp_path, monkeypatch):
     assert answer is None and similarity == pytest.approx(0.54, abs=0.01)
     calls = encoder.calls
     assert lookup(encoder, key("What is the capital of Japan?"), 0) == (None, None) and encoder.calls == calls
+
+
+@pytest.mark.parametrize("left,right", [
+    ("How many hours for a refund?", "How many days for a refund?"),
+    ("Do I need rice and beans?", "Do I need rice or beans?"),
+    ("Can I order without milk?", "Can I order milk except milk?"),
+])
+def test_preserve_answer_constraints(left, right):
+    assert signature(left) != signature(right)
+
+
+def test_user_specific_context_isolated():
+    assert key(user="A")[0] != key(user="B")[0]
+
+
+def test_selected_provider_and_experiment_arm_partition_auto_requests():
+    body = {"model": "auto", "messages": [{"role": "user", "content": "What is the refund policy?"}]}
+    def partition(provider, arm):
+        return scope(TEAM, "faq", body, 0, provider, arm)[0]
+    assert len({partition(("alpha", "small"), "A"), partition(("beta", "small"), "A"),
+                partition(("alpha", "large"), "A"), partition(("alpha", "small"), "B")}) == 4
