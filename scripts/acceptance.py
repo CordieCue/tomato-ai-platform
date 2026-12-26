@@ -57,13 +57,13 @@ def main():
             used = reply.headers.get("x-tomato-provider")
             survived = reply.status_code == 200 and used not in (None, name)
             check(f"M2 chaos {name} stream={stream}", survived, f"served by {used}")
-        survivor = next(n for n in names if n != name)
+        unavailable = ",".join(other for other in names if other != name)
         completion = client.chat.completions.create(
-            model="auto", messages=[{"role": "user", "content": "Use get_order to look up order T123."}], tools=[TOOL],
-            temperature=0, max_tokens=100, extra_headers={"X-Tomato-Chaos": f"fail-provider={name}"})
+            model=name, messages=[{"role": "user", "content": "Use get_order to look up order T123."}], tools=[TOOL],
+            temperature=0, max_tokens=512, extra_headers={"X-Tomato-Chaos": f"fail-provider={unavailable}"})
         call = completion.choices[0].message.tool_calls
         ok = bool(call) and json.loads(call[0].function.arguments).get("order_id") == "T123"
-        check(f"M1 tool call on {survivor}", ok)
+        check(f"M1 tool call on {name}", ok)
 
     limited = team(rpm=2)
     codes = [ask(limited, f"Hi {i}", max_tokens=5).status_code for i in range(3)]

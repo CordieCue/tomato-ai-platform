@@ -1,0 +1,78 @@
+[
+  {
+    "scenario": "local providers unavailable",
+    "tool": "get_order",
+    "order_id": "T123",
+    "receipt": {
+      "id": "3f7941e1f9b3485081018971befe310b",
+      "provider": "kilo",
+      "model": "kilo-auto/free",
+      "status": 200,
+      "fallback": true,
+      "attempts": [
+        {
+          "provider": "llama",
+          "model": "qwen3-1.7b",
+          "status": "chaos_injected",
+          "latency_ms": 0
+        },
+        {
+          "provider": "ollama",
+          "model": "qwen2.5:1.5b",
+          "status": "chaos_injected",
+          "latency_ms": 0
+        },
+        {
+          "provider": "kilo",
+          "model": "kilo-auto/free",
+          "status": "ok",
+          "latency_ms": 1570.29
+        }
+      ],
+      "input_tokens": 84,
+      "output_tokens": 40,
+      "cost_inr": 0.00488,
+      "latency_ms": 1578.17,
+      "redactions": 0,
+      "cache": "bypass",
+      "pending_attempts": 0,
+      "settled_tokens": 124,
+      "settled_inr": 0.00488
+    }
+  },
+  {
+    "scenario": "hosted provider unavailable",
+    "tool": "get_order",
+    "order_id": "T123",
+    "receipt": {
+      "id": "9c5117ab05944602b59ca4b89df61b87",
+      "provider": "llama",
+      "model": "qwen3-1.7b",
+      "status": 200,
+      "fallback": true,
+      "attempts": [
+        {
+          "provider": "kilo",
+          "model": "kilo-auto/free",
+          "status": "chaos_injected",
+          "latency_ms": 0
+        },
+        {
+          "provider": "llama",
+          "model": "qwen3-1.7b",
+          "status": "ok",
+          "latency_ms": 6177.89
+        }
+      ],
+      "input_tokens": 161,
+      "output_tokens": 24,
+      "cost_inr": 0.003084,
+      "latency_ms": 6180.23,
+      "redactions": 0,
+      "cache": "bypass",
+      "pending_attempts": 0,
+      "settled_tokens": 185,
+      "settled_inr": 0.003084
+    }
+  }
+]

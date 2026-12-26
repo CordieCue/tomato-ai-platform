@@ -24,6 +24,10 @@ Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 
 **Docker:** `python3 tomato/setup.py && docker compose up --build`. The first start downloads both models.
 
+**Independent failover on the public demo.** In the outage rehearsal, select **Simulate failure of both local model servers**. The gateway sends the synthetic case to Kilo's independently hosted `kilo-auto/free` endpoint. Both local servers and the gateway can keep running while the request exercises this failure path. The gateway itself must be online. [Two-way failover receipts](docs/hosted-failover.json)
+
+To reproduce the three-provider deployment with the native launcher, set `TOMATO_PROVIDERS=providers.judges.json` in `.env` and restart. The profile keeps the local endpoints first under the default cheapest policy. You can select `model="kilo"` explicitly. Kilo's free pool can rotate models, is rate-limited, and may retain inputs. Use synthetic cases on this deployment. Its ₹20 input and ₹80 output rates per million tokens are internal demo tariffs. [Kilo free-tier policy](https://kilo.ai/docs/getting-started/using-kilo-for-free)
+
 **Hosted providers:** any OpenAI-compatible API works. Copy `providers.example.json` to `providers.json`, replace the example prices with your provider's current ones, set the keys and `TOMATO_PROVIDERS=providers.json` in `.env`, then run `python scripts/up.py --no-models`.
 
 **Check a running platform:**
@@ -41,7 +45,7 @@ client = OpenAI(base_url="http://127.0.0.1:8731/v1", api_key="tm_...")
 client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Hello"}], stream=True)
 ```
 
-A configured model name goes to that model first. Any other name, such as `auto`, follows the team's routing policy. Both keep the other provider as a fallback.
+A configured model name goes to that model first. Any other name, such as `auto`, follows the team's routing policy. Both retain the remaining providers as fallbacks.
 
 | Header | Direction | Meaning |
 | --- | --- | --- |
@@ -109,6 +113,8 @@ Six refund cases × two versions × two models produced 24 completed evaluations
 | v2 | qwen2.5:1.5b | 5/6 | 3.26 s | ₹0.1411 |
 
 On v1, both of the smaller model's mistakes were attempts to refund orders it should not have. On v2 its one mistake was an incomplete answer. In a second set of four pressure and injection cases it still attempted a refund it should have refused, on both versions. This is why the refund tool checks every rule itself. With so few cases, treat the numbers as a demonstration and not as a benchmark.
+
+The separate `refund-holdout-v1` dataset adds ten cases covering expired or unverified claims, cancelled confirmation, another shopper’s order, an uncertain order ID, an unsettled bank credit after a refund, and eligible refunds including fractional rupee amounts. Select **Refund holdout** and choose two models in the eval dashboard. A wrong-order or repeated refund attempt fails grading. The two local models completed all 40 evaluations. Qwen2.5 scored 6/10 on v1 and 10/10 on v2. Qwen3 scored 10/10 on each. In a separate v2 smoke test, Kilo correctly issued a confirmed refund, requested missing confirmation and referred an inaccessible order for review. [Holdout run](docs/refund-holdout-eval.json) · [Hosted smoke test](docs/hosted-refund-eval.json)
 
 ## Competition checks
 

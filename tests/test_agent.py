@@ -133,7 +133,8 @@ def test_prompt_versions_are_immutable_and_promotable(admin):
         assert admin.post(base + "/versions", json={"template": template}).status_code == 422
 
 
-def test_eval_runs_full_matrix_once_and_leaves_orders_alone(monkeypatch, admin):
+@pytest.mark.parametrize("dataset", ["refund-v1", "refund-holdout-v1"])
+def test_eval_runs_full_matrix_once_and_leaves_orders_alone(monkeypatch, admin, dataset):
     async def models(*_, **__):
         return httpx.Response(200, json={"data": [{"id": "small"}, {"id": "other"}, {"id": "auto"}]})
 
@@ -151,7 +152,7 @@ def test_eval_runs_full_matrix_once_and_leaves_orders_alone(monkeypatch, admin):
     monkeypatch.setattr(httpx.AsyncClient, "get", models)
     scripted(monkeypatch, decide)
     before = agent.orders()
-    run = admin.post("/api/evals", json={}).json()
+    run = admin.post("/api/evals", json={"dataset": dataset}).json()
     assert run["status"] == "queued" and run["models"] == ["small", "other"]
     asyncio.run(evals.run_next())
     assert asyncio.run(evals.run_next()) is False
@@ -160,3 +161,25 @@ def test_eval_runs_full_matrix_once_and_leaves_orders_alone(monkeypatch, admin):
     accuracy = {(r["version"], r["model"]): r["accuracy"] for r in result["results"]}
     assert len(accuracy) == 4 and accuracy[(1, "small")] == 1 and accuracy[(1, "other")] < 1  # refunds without consent
     assert agent.orders() == before
+
+
+@pytest.mark.parametrize("targets,expected", [(["T412"], "WRONG_ORDER"), (["T411", "T411"], "REPEATED_REFUND"),
+                                               (["T411"], "REFUND")])
+def test_holdout_grader_checks_refund_target_and_count(targets, expected):
+    item = evals.DATASETS["refund-holdout-v1"]["cases"][0]
+    tools = evals.SnapshotTools(item)
+    tools.run("get_order", item["order_id"])
+    for target in targets:
+        tools.run("create_refund", target)
+    assert evals.judge(item, tools, "Refund processed") == expected
+
+
+def test_eval_dashboard_lists_configured_model_choices(admin, monkeypatch):
+    from types import SimpleNamespace
+
+    models = ["local-a", "local-b", "hosted"]
+    monkeypatch.setattr(evals.settings, "providers", lambda: [SimpleNamespace(model=name) for name in models])
+    dashboard = admin.get("/api/evals").json()
+    assert dashboard["models"] == models
+    holdout = next(dataset for dataset in dashboard["datasets"] if dataset["id"] == "refund-holdout-v1")
+    assert len(holdout["cases"]) == 10

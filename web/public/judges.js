@@ -80,7 +80,7 @@ async function trial(authorization, outage, model = 'auto') {
   const headers = {Authorization:authorization, 'Content-Type':'application/json'};
   if (outage) headers['X-Tomato-Chaos'] = 'fail-provider=' + outage;
   const response = await checked('/v1/chat/completions', {
-    method:'POST', headers, body:JSON.stringify({model, temperature:0.2, max_tokens:48,
+    method:'POST', headers, body:JSON.stringify({model, temperature:0.2, max_tokens:outage?.includes(',') ? 512 : 48,
       messages:[{role:'user',content:'In one sentence, acknowledge a late delivery. Synthetic customer email is test@example.org.'}]})
   });
   const reply = await response.json();
@@ -98,12 +98,15 @@ pick('#drill').addEventListener('click', async () => {
     const team = await checked('/api/eval/team', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({rpm:4,budget_inr:2})});
     const authorization = 'Bearer ' + (await team.json()).api_key;
-    const baseline = await trial(authorization);
-    status.textContent = 'Simulating an outage of ' + baseline.receipt.provider + '…';
-    const alternate = await trial(authorization, baseline.receipt.provider, baseline.receipt.model);
+    const hosted = pick('#hosted-outage').checked;
+    const baseline = await trial(authorization, undefined, hosted ? 'llama' : 'auto');
+    const failures = hosted ? ['llama','ollama'] : [baseline.receipt.provider];
+    status.textContent = 'Simulating an outage of ' + failures.join(' and ') + '…';
+    const alternate = await trial(authorization, failures.join(','), baseline.receipt.model);
     const runs = [baseline, alternate];
     const verified = alternate.receipt.provider !== baseline.receipt.provider && alternate.receipt.fallback &&
-      alternate.receipt.attempts.some(a => a.provider === baseline.receipt.provider && a.status === 'chaos_injected') &&
+      (!hosted || alternate.receipt.provider === 'kilo') &&
+      failures.every(name => alternate.receipt.attempts.some(a => a.provider === name && a.status === 'chaos_injected')) &&
       runs.every(r => r.receipt.redactions > 0 && r.receipt.status === 200 && r.reported_tokens > 0 &&
         r.receipt.pending_attempts === 0 && r.receipt.settled_tokens === r.reported_tokens &&
         Math.abs(r.receipt.settled_inr - r.receipt.cost_inr) < 0.000001);
@@ -118,3 +121,7 @@ pick('#drill').addEventListener('click', async () => {
   finally { button.disabled = false; }
 });
 pick('#drill').disabled = false;
+
+checked('/api/eval/providers').then(response => response.json()).then(({providers}) => {
+  pick('#hosted-option').hidden = !['llama', 'ollama', 'kilo'].every(name => providers.includes(name));
+}).catch(() => { /* The ordinary rehearsal still works when discovery is unavailable. */ });

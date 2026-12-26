@@ -1,0 +1,45 @@
+{
+  "id": "50754465c33a495ebefcf212ceacea1d",
+  "dataset": "refund-holdout-v1",
+  "status": "completed",
+  "total": 40,
+  "completed": 40,
+  "results": [
+    {
+      "version": 1,
+      "model": "qwen2.5:1.5b",
+      "samples": 10,
+      "accuracy": 0.6,
+      "latency_ms": 4512.25,
+      "cost_inr": 0.170528,
+      "errors": 0
+    },
+    {
+      "version": 1,
+      "model": "qwen3-1.7b",
+      "samples": 10,
+      "accuracy": 1.0,
+      "latency_ms": 5051.25,
+      "cost_inr": 0.15786,
+      "errors": 0
+    },
+    {
+      "version": 2,
+      "model": "qwen2.5:1.5b",
+      "samples": 10,
+      "accuracy": 1.0,
+      "latency_ms": 4004.35,
+      "cost_inr": 0.222432,
+      "errors": 0
+    },
+    {
+      "version": 2,
+      "model": "qwen3-1.7b",
+      "samples": 10,
+      "accuracy": 1.0,
+      "latency_ms": 6308.34,
+      "cost_inr": 0.17748,
+      "errors": 0
+    }
+  ]
+}

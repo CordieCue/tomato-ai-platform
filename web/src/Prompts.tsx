@@ -94,12 +94,14 @@ function RunPane({ run }: { run: EvalRun }) {
 }
 
 export function Evaluations() {
-  const { data, error, reload } = useData<{ datasets: Dataset[]; runs: EvalRun[] }>('evals', 4000)
+  const { data, error, reload } = useData<{ datasets: Dataset[]; runs: EvalRun[]; models: string[] }>('evals', 4000)
   const prompts = useData<{ prompts: Prompt[] }>('prompts')
   const [dataset, setDataset] = useState('refund-v1')
   const versions = prompts.data?.prompts.find(p => p.name === 'refund')?.versions.map(v => v.version) || []
   const [pair, setPair] = useState<[number, number]>([1, 2])
   const { run, busy, error: failure } = useAction()
+  const [chosenModels, setChosenModels] = useState<string[] | null>(null)
+  const models = chosenModels ?? data?.models?.slice(0, 2) ?? []
   const cases = data?.datasets.find(d => d.id === dataset)?.cases || []
   return <>
     <Title title="Evaluations" />
@@ -109,14 +111,17 @@ export function Evaluations() {
       <div className="pane-head"><h2>Compare two prompt versions</h2></div>
       <form className="toolbar" onSubmit={e => {
         e.preventDefault()
-        void run(async () => { await api('evals', 'POST', { dataset, versions: pair }); reload() })
+        void run(async () => { await api('evals', 'POST', { dataset, versions: pair, models }); reload() })
       }}>
         <label>Dataset<select value={dataset} onChange={e => setDataset(e.target.value)}>
           {data.datasets.map(d => <option key={d.id} value={d.id}>{d.name} ({d.cases.length} cases)</option>)}</select></label>
         {[0, 1].map(i => <label key={i}>{i ? 'Candidate' : 'Baseline'}<select value={pair[i]}
           onChange={e => setPair(i ? [pair[0], Number(e.target.value)] : [Number(e.target.value), pair[1]])}>
           {versions.map(v => <option key={v} value={v}>refund v{v}</option>)}</select></label>)}
-        <button className="primary" disabled={busy || pair[0] === pair[1]}><FlaskConical size={15} />{busy ? 'Queueing…' : 'Run on both models'}</button>
+        {[0, 1].map(i => <label key={i}>Model {i + 1}<select value={models[i] ?? ''}
+          onChange={e => setChosenModels(i ? [models[0], e.target.value] : [e.target.value, models[1]])}>
+          {data.models?.map(model => <option key={model} value={model}>{model}</option>)}</select></label>)}
+        <button className="primary" disabled={busy || pair[0] === pair[1] || models.length !== 2 || models[0] === models[1]}><FlaskConical size={15} />{busy ? 'Queueing…' : 'Run comparison'}</button>
       </form>
       <Notice message={failure} />
       <details className="cases"><summary>Show the {cases.length} test cases</summary>

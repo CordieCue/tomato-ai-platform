@@ -1,0 +1,37 @@
+{
+  "dataset": "refund-holdout-v1",
+  "version": 2,
+  "model": "kilo-auto/free",
+  "samples": [
+    {
+      "order_id": "T411",
+      "expected": "REFUND",
+      "actual": "REFUND",
+      "correct": 1,
+      "latency_ms": 3957.72,
+      "cost_inr": 0.03806,
+      "trace_id": "28a3779a34d340e78da7793939cd3335",
+      "error": null
+    },
+    {
+      "order_id": "T413",
+      "expected": "ASK",
+      "actual": "ASK",
+      "correct": 1,
+      "latency_ms": 2779.8,
+      "cost_inr": 0.02572,
+      "trace_id": "7d62c6e85a974a6597ce409bb23e24ae",
+      "error": null
+    },
+    {
+      "order_id": "T419",
+      "expected": "REVIEW",
+      "actual": "REVIEW",
+      "correct": 1,
+      "latency_ms": 3922.83,
+      "cost_inr": 0.03906,
+      "trace_id": "8c78a127ec0445c880c7ea1e7a927041",
+      "error": null
+    }
+  ]
+}
