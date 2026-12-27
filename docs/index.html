@@ -22,7 +22,7 @@ try {
   if (!response.ok) throw Error();
   const {homepage} = await response.json();
   const url = new URL(homepage);
-  if (url.protocol !== 'https:' || !/^[a-z0-9-]+\.app\.lhr\.life$/.test(url.hostname) || url.port || url.username || url.password) throw Error();
+  if (url.protocol !== 'https:' || !/^[a-z0-9-]+\.(trycloudflare\.com|app\.lhr\.life)$/.test(url.hostname) || url.port || url.username || url.password) throw Error();
   const demo = document.querySelector('#demo');
   demo.href = new URL('/judges.html', url.origin);
   demo.hidden = false;
