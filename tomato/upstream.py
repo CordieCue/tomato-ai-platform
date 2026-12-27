@@ -5,13 +5,20 @@ first token for every request, and the ability to fall back when a JSON caller's
 """
 import asyncio
 import json
+import math
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 import httpx
 
 FORWARDED = ("messages", "tools", "tool_choice", "parallel_tool_calls", "temperature", "top_p", "stop", "seed",
              "frequency_penalty", "presence_penalty", "response_format", "logit_bias", "logprobs", "top_logprobs",
              "reasoning_effort")
+
+
+# When each provider last sent this process anything, on any request. It tells a frozen provider from a busy one.
+heard = {}
 
 
 class UpstreamError(Exception):
@@ -22,12 +29,21 @@ class UpstreamError(Exception):
         super().__init__(str(status))
 
 
+def retry_after(value):
+    """Seconds from a Retry-After header, which may be a number or an HTTP date."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+        except (ValueError, TypeError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def http_error(response):
     code = response.status_code
-    try:
-        wait = float(response.headers.get("retry-after", ""))
-    except ValueError:
-        wait = None
+    wait = retry_after(response.headers.get("retry-after", ""))
     if code == 429 or code >= 500 or code == 408:
         return UpstreamError(code, retry=True, retry_after=wait)
     # 400, 413 and 422 describe this request, not the provider's health.
@@ -59,16 +75,32 @@ def verified_usage(value):
     return {**value, "total_tokens": inputs + outputs}
 
 
+def well_formed(chunk):
+    if not isinstance(chunk, dict) or not isinstance(chunk.get("choices") or [], list):
+        return False
+    for choice in chunk.get("choices") or []:
+        delta = choice.get("delta") or {} if isinstance(choice, dict) else None
+        if not isinstance(delta, dict) or not isinstance(delta.get("content") or "", str):
+            return False
+        calls = delta.get("tool_calls") or []
+        if not isinstance(calls, list) or not all(
+                isinstance(c, dict) and isinstance(c.get("function") or {}, dict) for c in calls):
+            return False
+    return True
+
+
 class Stream:
-    def __init__(self, client, provider, payload):
+    def __init__(self, client, provider, payload, *, accept_empty=True):
         self.client, self.provider, self.payload = client, provider, payload
-        self.response = self.usage = self.finish = None
+        self.accept_empty = accept_empty
+        self.response = self.usage = self.finish = self.watch = None
         self.buffered, self.done, self.wait_ms = [], False, 0.0
 
     async def _lines(self):
         # httpx's line iterator also splits on U+2028, which is legal inside a JSON string.
         pending = b""
         async for data in self.response.aiter_bytes():
+            heard[self.provider.name] = time.monotonic()
             pending += data
             *lines, pending = pending.split(b"\n")
             for line in lines:
@@ -90,8 +122,10 @@ class Stream:
                 chunk = json.loads(data)
             except ValueError:
                 raise UpstreamError("malformed_stream", sent=True) from None
-            if not isinstance(chunk, dict) or chunk.get("error"):
+            if isinstance(chunk, dict) and chunk.get("error"):
                 raise UpstreamError("stream_error", sent=True)
+            if not well_formed(chunk):
+                raise UpstreamError("malformed_stream", sent=True)
             if chunk.get("usage"):
                 self.usage = verified_usage(chunk["usage"])
             for choice in chunk.get("choices") or []:
@@ -100,20 +134,31 @@ class Stream:
         if not self.finish:
             raise UpstreamError("stream_truncated", sent=True)
 
-    @staticmethod
-    def _meaningful(chunk):
+    def _meaningful(self, chunk):
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
-            if choice.get("finish_reason") or any(
-                    delta.get(k) for k in ("content", "tool_calls", "refusal", "reasoning_content")):
+            if any(delta.get(k) for k in ("content", "tool_calls", "refusal", "reasoning_content")):
+                return True
+            # "stop" with nothing before it is a failed answer. Other reasons, such as "length", explain themselves.
+            if choice.get("finish_reason") and (self.accept_empty or choice["finish_reason"] != "stop"):
                 return True
         return False
 
-    async def open(self):
+    def _watch(self, deadline, silence, started):
+        """End the wait once the provider has been silent towards every request for `silence` seconds."""
+        quiet = time.monotonic() - max(started, heard.get(self.provider.name, 0))
+        if quiet >= silence:
+            deadline.reschedule(asyncio.get_running_loop().time())
+        else:
+            self.watch = asyncio.get_running_loop().call_later(silence - quiet, self._watch, deadline, silence, started)
+
+    async def open(self, allowance=None, silence=None):
         """Return once the first usable event arrives. Everything before that point is safe to fail over."""
         p, started, sent = self.provider, time.monotonic(), False
         try:
-            async with asyncio.timeout(p.timeout_s):
+            async with asyncio.timeout(min(p.timeout_s, allowance or p.timeout_s)) as deadline:
+                if silence:
+                    self._watch(deadline, silence, started)
                 request = self.client.build_request(
                     "POST", p.base_url.rstrip("/") + "/chat/completions", json=self.payload, headers=p.headers(),
                     timeout=httpx.Timeout(p.timeout_s, connect=3))
@@ -126,7 +171,8 @@ class Stream:
                     self.buffered.append(chunk)
                     if self._meaningful(chunk):
                         return self
-                raise UpstreamError("empty_stream", sent=True)
+                # The provider is healthy but said nothing. Usage has arrived by now, so the attempt is billed.
+                raise UpstreamError("empty_answer", sent=True, counts=False)
         except (TimeoutError, httpx.TimeoutException) as exc:
             await self.close()
             # A slow provider will probably be slow again, so go to the next one instead of retrying.
@@ -138,15 +184,24 @@ class Stream:
             await self.close()
             raise
         finally:
+            if self.watch:
+                self.watch.cancel()
             self.wait_ms = (time.monotonic() - started) * 1000
 
     async def chunks(self):
         try:
             for chunk in self.buffered:
                 yield chunk
-            async for chunk in self.events:
+            while True:
+                try:
+                    async with asyncio.timeout(self.provider.idle_timeout_s):
+                        chunk = await anext(self.events, None)
+                except TimeoutError:
+                    raise UpstreamError("stream_stalled", sent=True) from None
+                if chunk is None:
+                    return
                 yield chunk
-        except (httpx.HTTPError, TimeoutError):
+        except httpx.HTTPError:
             raise UpstreamError("stream_interrupted", sent=True) from None
 
     async def collect(self):

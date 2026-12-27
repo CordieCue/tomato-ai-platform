@@ -64,6 +64,9 @@ def main():
         call = completion.choices[0].message.tool_calls
         ok = bool(call) and json.loads(call[0].function.arguments).get("order_id") == "T123"
         check(f"M1 tool call on {name}", ok)
+    dark = ask(key, "Hello there", {"X-Tomato-Chaos": "fail-provider=" + ",".join(names)})
+    check("M2 every provider down", dark.status_code == 503 and "retry-after" in dark.headers,
+          dark.headers.get("x-tomato-attempts", ""))
 
     limited = team(rpm=2)
     codes = [ask(limited, f"Hi {i}", max_tokens=5).status_code for i in range(3)]

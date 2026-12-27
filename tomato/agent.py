@@ -278,8 +278,21 @@ async def refund(body: RefundRequest):
     text = body.message
     if body.order_id and body.order_id not in text.upper():
         text += f" Order {body.order_id}."
+    degraded = False
     async with httpx.AsyncClient(timeout=210, trust_env=False) as client:
-        words = await run.resolve(client, text, tools)
+        try:
+            words = await run.resolve(client, text, tools)
+        except HTTPException as exc:
+            if exc.status_code != 429 and exc.status_code < 500:
+                raise
+            # No model is left. A refund may already be committed, so answer from the database instead of failing.
+            words, degraded = "", True
+            mentioned = re.search(r"\bT\d{3,6}\b", text.upper())
+            if not run.steps and mentioned:
+                result = tools.run("get_order", mentioned[0])
+                run.steps.append({"name": "get_order", "order_id": mentioned[0], "result": result["status"], "by": "app"})
+            if tools.decision == "review":
+                tools.escalated = True
     decision, order = tools.decision, tools.order
     outcome = verified_outcome(decision, order)
     if not words or (decision not in ("refunded", "already_refunded") and CLAIMS_REFUND.search(words)):
@@ -287,7 +300,8 @@ async def refund(body: RefundRequest):
     return {
         "run_id": run.run_id, "decision": decision, "reply": words, "outcome": outcome,
         "order_id": (order or {}).get("order_id") or body.order_id, "amount_inr": (order or {}).get("amount_inr", 0),
-        "receipt": (order or {}).get("receipt"), "escalated": tools.escalated, "trace_ids": run.trace_ids, "tools": run.steps,
+        "receipt": (order or {}).get("receipt"), "escalated": tools.escalated, "degraded": degraded,
+        "trace_ids": run.trace_ids, "tools": run.steps,
         "prompt_version": run.version, "cost_inr": float(run.cost), "provider": run.provider,
         "latency_ms": round((time.monotonic() - started) * 1000, 2),
     }

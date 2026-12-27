@@ -100,6 +100,30 @@ def test_model_that_never_uses_tools_ends_in_review(monkeypatch):
     assert ask(message="I want a refund")["decision"] == "review" and len(seen) == 4  # no order to look up
 
 
+def test_refund_survives_an_outage_that_starts_after_it_was_issued(monkeypatch):
+    replies = iter([call("get_order", "T101"), call("create_refund", "T101", 2)])
+
+    def decide(*_):
+        try:
+            return next(replies)
+        except StopIteration:
+            raise httpx.ConnectError("gateway gone") from None
+    scripted(monkeypatch, decide)
+    result = ask(order_id="T101", confirmed=True)
+    assert result["decision"] == "refunded" and result["degraded"] and result["receipt"] in result["reply"]
+
+
+@pytest.mark.parametrize("order,decision,escalated", [("T101", "review", True), ("T102", "ineligible", False)])
+def test_total_outage_answers_from_records_and_never_refunds(monkeypatch, order, decision, escalated):
+    def decide(*_):
+        raise httpx.ConnectError("gateway gone")
+    before = agent.orders()
+    scripted(monkeypatch, decide)
+    result = ask(order_id=order, confirmed=True)
+    assert (result["decision"], result["escalated"], result["degraded"]) == (decision, escalated, True)
+    assert agent.orders() == before
+
+
 def test_loop_is_bounded(monkeypatch):
     seen = scripted(monkeypatch, lambda *_: call("get_order", "T101"))
     assert ask(order_id="T101", confirmed=True)["decision"] == "review" and len(seen) == agent.MAX_STEPS

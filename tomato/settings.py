@@ -13,6 +13,8 @@ EVAL_ENABLED = os.getenv("TOMATO_EVAL_ENABLED", "false").lower() in ("1", "true"
 MAX_OUTPUT = int(os.getenv("TOMATO_MAX_OUTPUT_TOKENS", "4096"))
 DEFAULT_OUTPUT = int(os.getenv("TOMATO_DEFAULT_OUTPUT_TOKENS", "512"))
 CONTROL_URL = os.getenv("TOMATO_CONTROL_URL", "http://127.0.0.1:8732").rstrip("/")
+# Time a request may spend finding a provider that starts answering, across every retry and fallback.
+DEADLINE_S = float(os.getenv("TOMATO_DEADLINE_S", "120"))
 AGENT_URL = os.getenv("TOMATO_AGENT_URL", "http://127.0.0.1:8733").rstrip("/")
 TRACE_PREVIEW = os.getenv("TOMATO_TRACE_PREVIEW", "false").lower() in ("1", "true", "yes")
 DEBUG = os.getenv("TOMATO_DEBUG", "false").lower() in ("1", "true", "yes")
@@ -30,7 +32,9 @@ class Provider(BaseModel):
     cached_inr: float | None = Field(default=None, ge=0)
     quality: float = Field(default=0.5, ge=0, le=1)
     baseline_ms: float = Field(default=1000, ge=0)
-    timeout_s: float = Field(default=90, gt=0)
+    timeout_s: float = Field(default=90, gt=0)  # until the first token
+    silence_s: float = Field(default=20, gt=0)  # give up early if no request hears from it and a fallback exists
+    idle_timeout_s: float = Field(default=30, gt=0)  # between chunks after it
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
 
     def headers(self):

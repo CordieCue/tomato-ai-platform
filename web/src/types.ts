@@ -110,6 +110,7 @@ export interface Resolution {
   outcome: string
   receipt: string | null
   escalated: boolean
+  degraded: boolean
   prompt_version: number
   cost_inr: number
   latency_ms: number

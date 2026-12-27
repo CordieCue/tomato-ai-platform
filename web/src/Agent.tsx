@@ -55,14 +55,15 @@ export function Agent({ providers }: { providers: Overview['providers'] }) {
         {!result ? <Empty>{busy ? 'The agent is working through its tools…' : 'Send a request to see the decision and each tool call.'}</Empty>
           : <div className="stack inset">
             <blockquote>{result.reply}</blockquote>
+            {result.degraded && <p>No model could finish this request. This answer comes from order records only.</p>}
             <p><strong>Verified record:</strong> {result.outcome}</p>
             <h3>Tool calls</h3>
             {!result.tools.length ? <p>No tool was called.</p> : <ol className="attempts">{result.tools.map((t, i) => <li key={i}>
               <div className="spread"><code>{t.name}({t.order_id})</code><span>{t.by === 'app' && 'by the app, '}{pretty(t.result)}</span></div></li>)}</ol>}
             <dl className="details">
               <div><dt>Model calls</dt><dd>{result.trace_ids.length}</dd></div>
-              <div><dt>Provider</dt><dd>{result.provider}</dd></div>
-              <div><dt>Prompt</dt><dd>refund v{result.prompt_version}</dd></div>
+              <div><dt>Provider</dt><dd>{result.provider || 'None available'}</dd></div>
+              <div><dt>Prompt</dt><dd>{result.prompt_version ? 'refund v' + result.prompt_version : '—'}</dd></div>
               <div><dt>Time</dt><dd>{elapsed(result.latency_ms)}</dd></div>
               <div><dt>Cost</dt><dd>{currency(result.cost_inr)}</dd></div>
               <div><dt>Escalated</dt><dd>{result.escalated ? 'Yes' : 'No'}</dd></div>

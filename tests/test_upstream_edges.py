@@ -7,7 +7,7 @@ from tomato.upstream import Stream, UpstreamError
 
 
 def stream_with(*events):
-    stream = Stream(None, SimpleNamespace(), {})
+    stream = Stream(None, SimpleNamespace(name="stub", idle_timeout_s=5), {})
 
     async def lines():
         for event in events:

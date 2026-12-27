@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from redis.asyncio import Redis
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.routing import Route
 
 from . import db, evals, mcp_server, prompts, reports, settings
@@ -55,6 +56,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Tomato control plane", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 api = APIRouter(prefix="/api", dependencies=[Depends(admin)])
 
 

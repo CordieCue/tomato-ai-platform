@@ -97,6 +97,8 @@ class Providers:
         action = self.script[name].popleft() if self.script[name] else self.default
         if isinstance(action, int):
             return JSONResponse({"error": {"message": "echo: " + json.dumps(body)}}, action)
+        if isinstance(action, tuple):  # (status, Retry-After)
+            return JSONResponse({"error": {"message": "slow down"}}, action[0], {"retry-after": str(action[1])})
         return StreamingResponse(self.stream(action, body), media_type="text/event-stream")
 
     async def stream(self, action, body):
@@ -107,6 +109,15 @@ class Providers:
         yield chunk({"role": "assistant", "content": ""})
         if action == "hang":
             await asyncio.sleep(30)
+        if action == "late":
+            await asyncio.sleep(1.2)
+        if action == "steady":
+            for _ in range(15):
+                yield chunk({"content": "tick "})
+                await asyncio.sleep(0.1)
+        if action == "malformed":
+            yield 'data: {"choices": [null]}\n\n'
+            return
         if action == "error_after_role":
             yield 'data: {"error": {"message": "overloaded"}}\n\n'
             return
@@ -118,6 +129,7 @@ class Providers:
                 yield chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
             yield chunk({}, "tool_calls")
         else:
+            action = "" if action == "empty" else action
             text = "Partial" if action in ("die_midway", "slow") else action
             for word in text.split(" "):
                 yield chunk({"content": word + " "} if word != text.split(" ")[-1] else {"content": word})
@@ -150,9 +162,9 @@ def platform(tmp_path, monkeypatch, redis_url):
         monkeypatch.setattr(settings, "CONTROL_URL", plane.url)
         (tmp_path / "providers.json").write_text(json.dumps([
             {"name": "alpha", "base_url": upstream.url + "/alpha/v1", "model": "small", "input_inr": 10, "output_inr": 20,
-             "quality": 0.4, "baseline_ms": 900, "timeout_s": 1.5},
+             "quality": 0.4, "baseline_ms": 900, "timeout_s": 1.5, "idle_timeout_s": 1},
             {"name": "beta", "base_url": upstream.url + "/beta/v1", "model": "large", "input_inr": 100, "output_inr": 200,
-             "quality": 0.9, "baseline_ms": 200, "timeout_s": 1.5}]))
+             "quality": 0.9, "baseline_ms": 200, "timeout_s": 1.5, "idle_timeout_s": 1}]))
         settings.providers.cache_clear()
         with Server(gateway.app) as edge:
             http = httpx.Client(base_url=edge.url, timeout=20)

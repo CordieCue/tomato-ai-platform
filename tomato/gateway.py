@@ -8,11 +8,12 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import random
 import re
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from contextlib import asynccontextmanager, closing
 
 import httpx
@@ -29,6 +30,8 @@ from .upstream import Stream, UpstreamError, build_payload
 
 log = logging.getLogger("tomato.gateway")
 LABEL = re.compile(r"[^A-Za-z0-9_.:@/-]")
+FALLBACK_RESERVE_S = 10  # kept back from the deadline for each provider still to try
+REJECTED = (400, 413, 422)  # these describe the request, not the provider
 MAX_BODY = 4 * 1024 * 1024
 ROLES = {"system", "developer", "user", "assistant", "tool", "function"}
 ERROR_TYPES = {401: "authentication_error", 403: "permission_error", 429: "rate_limit_error"}
@@ -153,6 +156,8 @@ class Call:
                            "x-tomato-fallback": str(self.fallback).lower()})
         if self.prompt:
             values["x-tomato-prompt"] = self.prompt
+        if self.attempts:
+            values["x-tomato-attempts"] = ", ".join(f"{a['provider']}={a['status']}" for a in self.attempts)
         if self.variant:
             values["x-tomato-variant"] = self.variant
         if self.overhead_ms is not None:
@@ -166,6 +171,7 @@ class Call:
         gw.stats["requests"] += 1
         gw.stats[f"status_{status // 100}xx"] += 1
         gw.stats["cache_" + self.cache] += 1
+        gw.stats["fallbacks"] += self.fallback
         gw.publisher.emit({
             "id": self.id, "team_id": self.team["id"] if self.team else None, "run_id": self.run_id, "at": self.at,
             "route": self.route, "provider": self.provider.name if self.provider else None,
@@ -183,7 +189,7 @@ def failure(call, status, code, message, retry=None):
     call.finish(status, code)
     headers = call.headers()
     if retry:
-        headers["retry-after"] = str(int(retry))
+        headers["retry-after"] = str(math.ceil(retry))
     kind = "insufficient_quota" if "budget" in code else ERROR_TYPES.get(
         status, "server_error" if status >= 500 else "invalid_request_error")
     return JSONResponse({"error": {"message": message, "type": kind, "param": None, "code": code}}, status, headers)
@@ -295,10 +301,32 @@ async def plan(call, body, limit):
     return ranked, shadow
 
 
+def allowance(call, provider, later):
+    """Seconds this attempt may wait for a first token, keeping some of the deadline for the providers after it."""
+    left = settings.DEADLINE_S - (time.monotonic() - call.started)
+    return min(provider.timeout_s, max(left - FALLBACK_RESERVE_S * later, left / (later + 1)))
+
+
+async def exhausted(errors, skipped, denied):
+    """One error that is true of every provider, not only of the first one tried."""
+    statuses = [e.status for e in errors] + [429 for reason in skipped.values() if reason == "rate_limited"]
+    if denied and not statuses:
+        return denied
+    waits = [e.retry_after for e in errors] + [await gw.breaker.wait(name) for name in skipped]
+    wait = min((w for w in waits if w), default=None)
+    if statuses and all(s in REJECTED for s in statuses):
+        return UpstreamError(400)
+    return UpstreamError(429 if statuses and all(s == 429 for s in statuses) else 503, retry_after=wait)
+
+
 async def dispatch(call, body, limit, order, *, collect):
     """Try providers in order. Returns (stream, hold, answer) after the first usable event, or raises."""
-    last, denied = None, None
-    for provider in order:
+    errors, skipped, denied = [], {}, None
+    # Open circuits go to the back of the queue. They get an early probe only if nobody else can answer.
+    queue = deque((provider, False) for provider in order)
+    while queue:
+        provider, last_resort = queue.popleft()
+
         def record(status, started=None, *, provider=provider):
             elapsed = (time.monotonic() - started) * 1000 if started else 0
             call.attempts.append({"provider": provider.name, "model": provider.model, "status": status,
@@ -307,15 +335,27 @@ async def dispatch(call, body, limit, order, *, collect):
         if provider.name in call.chaos or provider.model in call.chaos:
             # Request-local: it never touches shared circuit state or the network.
             record("chaos_injected")
-            last = last or UpstreamError("chaos_injected")
             continue
-        gate = await gw.breaker.allow(provider.name)
-        if gate == "open":
-            record("circuit_open")
-            last = last or UpstreamError("circuit_open")
+        if last_resort:
+            if not await gw.breaker.claim(provider.name):
+                continue
+            gate = "last_resort"
+        else:
+            gate = await gw.breaker.allow(provider.name)
+        if gate in ("open", "rate_limited"):
+            record("circuit_open" if gate == "open" else gate)
+            skipped[provider.name] = gate
+            if gate == "open":
+                queue.append((provider, True))
             continue
         payload = build_payload(body, provider, limit)
         for tried in range(2):
+            patience = allowance(call, provider, sum(not late for _, late in queue))
+            if patience <= 0:
+                record("deadline_exceeded")
+                errors.append(UpstreamError("deadline_exceeded"))
+                await gw.breaker.abandon(provider.name, gate)
+                break
             try:
                 hold = await asyncio.to_thread(limits.reserve, call.team, call.id, provider, payload, limit)
             except Denied as exc:
@@ -323,9 +363,10 @@ async def dispatch(call, body, limit, order, *, collect):
                 record(exc.code)
                 await gw.breaker.abandon(provider.name, gate)
                 break
-            stream, started = Stream(gw.client, provider, payload), time.monotonic()
+            others = any(not late and not {p.name, p.model} & call.chaos for p, late in queue)
+            stream, started = Stream(gw.client, provider, payload, accept_empty=not others), time.monotonic()
             try:
-                await stream.open()
+                await stream.open(patience, provider.silence_s if others else None)
                 answer = await stream.collect() if collect else None
                 if collect or gate == "closed":
                     await gw.breaker.success(provider.name, gate, stream.wait_ms)
@@ -335,19 +376,24 @@ async def dispatch(call, body, limit, order, *, collect):
                 await stream.close()
                 # An error before generation costs nothing. A stream that broke may be billed, so keep its hold.
                 await asyncio.to_thread(settle, call, hold, stream, exc.sent)
+                # A wait that our own deadline cut short says little about the provider.
+                rushed = exc.status == "timeout" and patience < min(provider.timeout_s, FALLBACK_RESERVE_S)
                 state = gate
-                if exc.counts:
-                    state = await gw.breaker.failure(provider.name, gate, f"{call.id}:{tried}")
+                if exc.counts and not rushed:
+                    state = await gw.breaker.failure(provider.name, gate, f"{call.id}:{tried}",
+                                                            weight=2 if exc.status == "timeout" else 1)
                     if state == "open":
                         log.warning("Circuit open for %s after %s", provider.name, exc.status)
                 else:
                     await gw.breaker.abandon(provider.name, gate)
-                last = exc if last is None or last.status in ("chaos_injected", "circuit_open") else last
                 if exc.retry and tried == 0 and state == "closed" and (exc.retry_after or 0) <= 2:
                     pause = max(exc.retry_after or 0, random.uniform(0.1, 0.3))
                     call.upstream_ms += pause * 1000
                     await asyncio.sleep(pause)
                     continue
+                if exc.status == 429 and exc.retry_after:
+                    await gw.breaker.pause(provider.name, exc.retry_after)
+                errors.append(exc)
                 break
             except BaseException:  # The caller disconnected, or the server is stopping.
                 record("cancelled", started)
@@ -366,9 +412,7 @@ async def dispatch(call, body, limit, order, *, collect):
             else:
                 call.upstream_ms += stream.wait_ms
             return stream, hold, answer
-    if denied and (last is None or last.status in ("chaos_injected", "circuit_open")):
-        raise denied
-    raise last
+    raise await exhausted(errors, skipped, denied)
 
 
 def settle(call, hold, stream, billable):
@@ -435,7 +479,7 @@ async def relay(call, body, stream, hold, after):
                                 **({"logprobs": choice["logprobs"]} if choice.get("logprobs") else {})})
             if choices:
                 yield frame({**base, "choices": choices})
-        if call.provider_gate == "half_open":
+        if call.provider_gate != "closed":
             await gw.breaker.success(call.provider.name, call.provider_gate, stream.wait_ms)
         # Settle before the terminator, so a caller that saw [DONE] also sees its spend.
         settled, hold = hold, None
@@ -453,7 +497,7 @@ async def relay(call, body, stream, hold, after):
     finally:
         if hold:
             settle(call, hold, stream, True)
-        if status == 499 and call.provider_gate == "half_open":
+        if status == 499 and call.provider_gate != "closed":
             await asyncio.shield(gw.breaker.abandon(call.provider.name, call.provider_gate))
         call.finish(status, error)
         if status == 200:
@@ -524,6 +568,8 @@ async def structured(call, body, limit, order, validator):
          json.dumps(validator.schema, ensure_ascii=False)[:4000]}]}
     repair, count = guard.sanitize(repair)
     call.redactions += count
+    # Ask the provider that answered, so one repair never pays for the failed ones again.
+    order = sorted(order, key=lambda p: p is not call.provider)
     first_attempts = call.attempts
     call.attempts = []
     try:
@@ -597,11 +643,11 @@ async def chat(request: Request):
     except Denied as exc:
         return failure(call, exc.status, exc.code, exc.message, exc.retry)
     except UpstreamError as exc:
-        if exc.status in (400, 413, 422):
+        if exc.status in REJECTED:
             return failure(call, 400, "provider_rejected_request", "Every provider rejected this request's parameters")
         if exc.status == 429:
             return failure(call, 429, "providers_rate_limited", "Every provider is rate limited", exc.retry_after or 5)
-        return failure(call, 503, "providers_unavailable", "No provider could complete this request", 5)
+        return failure(call, 503, "providers_unavailable", "No provider could complete this request", exc.retry_after or 5)
     except asyncio.CancelledError:
         call.finish(499, "client_disconnected")
         raise

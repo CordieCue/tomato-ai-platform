@@ -44,6 +44,14 @@ The trace is put on a bounded in-memory queue and sent to a Redis stream in batc
 
 **Timeouts skip the retry.** A provider that has just timed out will probably do so again, so the request moves to the next one. Rate limits, 5xx errors and refused connections get one retry with jitter.
 
+**Silence separates frozen from busy.** A short timeout would punish a provider that is only queueing work. Each gateway worker instead notes when a provider last sent it anything, on any request. If that was more than `silence_s` ago and another provider is available, the waiting request moves on. The last provider always gets its full `timeout_s`. Workers do not share this note, so one that is waiting on a single queued request can move on too early.
+
+**Every wait has a limit.** `timeout_s` covers the first token and `idle_timeout_s` covers each gap after it. `TOMATO_DEADLINE_S` covers the whole search for a provider that answers, with 10 seconds kept back for each one still to try.
+
+**An empty answer is a failure.** A `stop` with no text, tool call or refusal falls back, and its tokens are still charged. It is returned only when no other provider is left. It does not count against the circuit.
+
+**The final error is true of every provider.** It is 429 only when all of them are rate limited, and 400 only when all of them rejected the request. Otherwise it is 503. `Retry-After` gives the soonest moment that one will be tried again.
+
 **Unknown usage stays charged.** If a caller disconnects before the provider reports usage, the reservation stays in the ledger as `pending`. That may overstate spend, but the budget cannot be bypassed.
 
 **The agent's model proposes and the database decides.** Ownership, eligibility, amount, confirmation and duplicates are checked in the transaction that issues the refund. Confirmation comes from the app and never from the model. If a small model skips the lookup, the app runs it. If it describes a due refund without issuing it, the app asks once more. The reply is compared with the committed state, so a false "your refund was processed" is replaced.

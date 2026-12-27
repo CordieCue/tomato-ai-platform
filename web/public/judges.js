@@ -34,6 +34,7 @@ pick('form').addEventListener('submit', async event => {
     const provider = response.headers.get('x-tomato-provider');
     const model = response.headers.get('x-tomato-model');
     const fallback = response.headers.get('x-tomato-fallback') === 'true';
+    const route = (response.headers.get('x-tomato-attempts') || '').replaceAll('=', ' ').replaceAll('_', ' ').replaceAll(', ', ' → ');
     pick('#status').textContent = 'Streaming from ' + provider + '…';
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '', complete = false, tokens;
@@ -56,7 +57,7 @@ pick('form').addEventListener('submit', async event => {
     }
     if (!complete) throw new Error('The stream stopped before completion.');
     pick('#status').textContent = fallback ? 'Completed using the fallback provider.' : 'Completed.';
-    pick('#meta').textContent = [provider, model, tokens == null ? '' : tokens + ' tokens',
+    pick('#meta').textContent = [route || provider, model, tokens == null ? '' : tokens + ' tokens',
       'Request ' + response.headers.get('x-request-id')].filter(Boolean).join(' · ');
   } catch (error) {
     pick('#status').textContent = error.message || 'Connection failed. Try again.';

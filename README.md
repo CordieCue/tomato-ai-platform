@@ -6,7 +6,7 @@ An OpenAI-compatible LLM gateway for a food delivery company, with a control pla
 
 **For judges:** [Open the live demo](https://cordiecue.github.io/tomato-ai-platform/) and select **Run outage rehearsal**. It sends two real completions, forces the first provider to fail on the second request, and lets you download both routing and billing receipts. No admin token is needed. [Example receipts](docs/outage-rehearsal.json)
 
-At 50 concurrent streams one gateway worker added **9.8 ms at p95 on a cache miss** and **6.6 ms with tools**. All 1,200 requests across four benchmark cases succeeded. [Method and measurements](#load-test)
+At 50 concurrent streams one gateway worker added **9.8 ms at p95 on a cache miss** and **6.6 ms with tools**. All 1,200 requests across four benchmark cases succeeded. On a busy laptop running on battery, the median rose to 31.1 ms and 16.7 ms. [Method and measurements](#load-test)
 
 ## Run it
 
@@ -23,6 +23,8 @@ python scripts/up.py                 # creates .env, starts every service, resta
 Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 
 **Docker:** `python3 tomato/setup.py && docker compose up --build`. The first start downloads both models.
+
+**Public address.** The fixed link finds whichever of two tunnels is healthy, Cloudflare first and localhost.run second. Both end at one computer, so it must stay on.
 
 **Independent failover on the public demo.** In the outage rehearsal, select **Simulate failure of both local model servers**. The gateway sends the synthetic case to Kilo's independently hosted `kilo-auto/free` endpoint. Both local servers and the gateway can keep running while the request exercises this failure path. The gateway itself must be online. [Two-way failover receipts](docs/hosted-failover.json)
 
@@ -54,6 +56,7 @@ A configured model name goes to that model first. Any other name, such as `auto`
 | `X-Tomato-Chaos: fail-provider=<name>` | request | Treats that provider as failing, for this request only |
 | `X-Request-Id` | response | Trace ID |
 | `X-Tomato-Provider`, `-Fallback`, `-Cache`, `-Overhead-Ms` | response | What served the request |
+| `X-Tomato-Attempts` | response | Every provider tried and why it was left, such as `llama=timeout, ollama=ok` |
 
 To use a prompt from the registry, add `"tomato": {"prompt": {"name": "refund", "variables": {...}}}` to the request body.
 
@@ -69,7 +72,7 @@ curl localhost:8731/api/eval/providers      # {"providers":["llama","ollama"]}
 | Area | Behaviour |
 | --- | --- |
 | Gateway | Streaming, tool calls, per-team keys, OpenAI error shapes |
-| Routing | Cheapest, fastest or best quality, per team and per route. One retry with backoff, fallback on 429, 5xx, timeouts and broken connections, shared circuit breaker |
+| Routing | Cheapest, fastest or best quality, per team and per route. One retry with backoff, fallback on 429, 5xx, timeouts, frozen providers, empty or malformed answers and broken connections, shared circuit breaker |
 | Budgets | Monthly ₹ and token budgets, RPM per key. Cost uses the token counts the provider reports |
 | Cache | Semantic, isolated by team, user context, route, selected model and A/B arm, with a configurable threshold and TTL |
 | Guardrails | Redacts phone, email, Aadhaar, PAN and card numbers before the cache, the provider and the logs. Blocked topics. JSON Schema output with one repair attempt |
@@ -79,6 +82,19 @@ curl localhost:8731/api/eval/providers      # {"providers":["llama","ollama"]}
 | Extras | Admin console, load test, shadow traffic, A/B routing, MCP server, Hindi and Hinglish PII including spoken digits, judge outage rehearsal with downloadable receipts |
 
 **MCP:** connect a client to `http://127.0.0.1:8731/mcp` with the admin token as the bearer token, or run `python -m tomato.mcp_server` for stdio. Then ask "which team spent the most yesterday?".
+
+## Outage drills
+
+These were run on the live stack against the real model servers, without the chaos header.
+
+| What was done to the first provider | What callers saw |
+| --- | --- |
+| Frozen with `SIGSTOP`, so it accepts connections and never answers | Three requests moved to the second provider after 10 s of silence (11 to 14 s in total). Then the circuit opened and the next request took 0.5 s |
+| Thawed | The first request after the cooldown was the probe. It succeeded and the circuit closed |
+| Killed with `SIGKILL` | Requests were served by the second provider in 0.9 s. The launcher restarted the server in about 6 s |
+| 50 streams at once on the laptop's CPU models | All 50 finished. 16 moved to the second provider. Median first token was 34 s, because the models were the limit |
+
+`tests/test_fallback.py` covers these cases and others with scripted providers. Most of it failed on the previous release.
 
 ## Load test
 
@@ -90,6 +106,8 @@ The verification run used `python scripts/loadtest.py --workers 1 --streams 50 -
 | Cache lookup and miss | 208.6 ms | 218.0 ms | 9.8 ms | 0/300 |
 | Tool request | 206.7 ms | 214.8 ms | 6.6 ms | 0/300 |
 | Cache hit | 12.0 ms | 13.1 ms | — | 0/300 |
+
+The table comes from the previous release on a quiet machine. The current release was then run five times on the same laptop on battery, short of memory and with a browser and the live models running. Added p95 had a median of 31.1 ms on a miss (23.1 to 70.4) and 16.7 ms with tools (11.3 to 27.6), so one run passed 50 ms. In alternating runs, the previous and current releases varied by the same amount.
 
 The load test also found three bugs that the unit tests had missed: a deadlock in SQLite 3.51.1 when many threads open and close a file, a crash when several workers start on a new database, and a cache lookup that added 467 ms at p95. All three are fixed.
 
@@ -121,13 +139,13 @@ The separate `refund-holdout-v1` dataset adds ten cases covering expired or unve
 | Scoring area | What to inspect or repeat |
 | --- | --- |
 | Gateway · 15 | `tests/test_upstream_edges.py` checks interleaved tool calls and a premature SSE terminator. `tests/test_gateway.py` exercises SDK streaming, JSON and malformed requests. |
-| Routing · 15 | Gateway tests cover retry, fallback, five failures opening a breaker, a single half-open probe, a probe that disconnects mid-answer and both providers down. The live rehearsal exposes the sequence of attempted providers. |
+| Routing · 15 | Gateway tests cover retry, fallback, five failures opening a breaker, a single half-open probe, a probe that disconnects mid-answer and both providers down. `tests/test_fallback.py` adds frozen, stalled, empty and malformed answers, `Retry-After`, the overall deadline and recovery when every circuit is open. The live rehearsal exposes the sequence of attempted providers. |
 | Budgets · 10 | `tests/test_limits.py` races two keys for the last reservation. The gateway tests cover exact RPM and disconnects. A request with missing or malformed usage retains its hold until reconciled. |
 | Cache · 8 | `tests/test_cache.py` checks units, negation, alternatives, user context, provider selection and A/B arms. Gateway tests check actual hits, team isolation and expiry. |
 | Guardrails · 12 | `tests/test_guard.py` covers Indian identifiers and Hindi speech. Gateway tests inspect the payload sent on both the initial call and the JSON repair attempt. |
 | Prompts and evals · 12 | `tests/test_agent.py` checks promotion, version pinning and the complete eval matrix. The table above reports the models’ decisions on real tool loops. |
 | Observability · 10 | Gateway tests stop trace delivery and check that inference continues. Control tests reconcile the dashboard with the ledger. Receipts expose trace and settlement values for one team's request. |
-| Reference agent · 8 | `scripts/acceptance.py` runs the live refund agent under a provider outage, then checks duplicate handling, ineligibility, confirmation and trace visibility. It resets seeded orders, so run it on a disposable demo database. |
+| Reference agent · 8 | `scripts/acceptance.py` runs the live refund agent under a provider outage, then checks duplicate handling, ineligibility, confirmation and trace visibility. If every model is down, the agent answers from order records or hands over to a person, and it never loses a refund that was already issued. The script resets seeded orders, so run it on a disposable demo database. |
 | Engineering · 10 | The load test above isolates gateway overhead. CI runs the suite, builds the container and checks the gateway, evaluator hooks and console. |
 | Bonus · up to 30 | The outage rehearsal checks a real failover, redaction and ledger reconciliation together. The platform also ships MCP spend queries, A/B assignment, shadow comparisons and Hindi PII redaction. |
 
@@ -137,7 +155,7 @@ A rehearsal receipt contains provider attempts, redaction count, status, latency
 
 **Where does the hot path end?** When the last byte is sent and the spend is settled. Tracing, shadow calls, cache writes, dashboards and evals run after or beside it. If the trace queue, the control plane or Redis is down, model requests still succeed.
 
-**How does the circuit breaker open and close?** Five failures within 30 seconds open it, and every gateway worker sees that through Redis. After 15 seconds one request is let through as a probe. If it succeeds the circuit closes. If it fails the circuit reopens for twice as long, up to 2 minutes. Chaos headers never affect it.
+**How does the circuit breaker open and close?** Five failures within 30 seconds open it, and every gateway worker sees that through Redis. After 15 seconds one request is let through as a probe. If it succeeds the circuit closes. If it fails the circuit reopens for twice as long, up to 2 minutes. A timeout counts as two failures, because timeouts arrive too slowly to reach five. If every other provider has failed, one request at a time may probe an open circuit early, so the platform recovers as soon as any provider does. A 429 with `Retry-After` pauses that provider for the stated time, up to a minute. Chaos headers never affect any of this.
 
 **How does the cache avoid a wrong answer?** Similarity alone is not safe. "Delhi to Mumbai" and "Mumbai to Delhi" score 0.99, and "is pork halal" against "is pork not halal" scores 0.98. So a stored answer is used only when two checks agree: the question's key terms, numbers, negation, direction and type of answer are identical, and the embeddings pass the team's threshold. Requests with personal data, tools, history, non-zero temperature or time-dependent words skip the cache. The cost is a lower hit rate.
 
