@@ -4,6 +4,8 @@ An OpenAI-compatible LLM gateway for a food delivery company, with a control pla
 
 ![Gateway overview](docs/console-overview.png)
 
+**Live platform:** https://strongman-audience-sinless.ngrok-free.dev · API base `https://strongman-audience-sinless.ngrok-free.dev/v1` · console login `tomato-demo-viewer` (read-only). The host's free tier shows browsers one notice page first, so select **Visit Site**. API clients do not see it.
+
 **For judges:** [Open the live demo](https://cordiecue.github.io/tomato-ai-platform/) and select **Run outage rehearsal**. It sends two real completions, forces the first provider to fail on the second request, and lets you download both routing and billing receipts. No admin token is needed. [Example receipts](docs/outage-rehearsal.json)
 
 At 50 concurrent streams one gateway worker added **9.8 ms at p95 on a cache miss** and **6.6 ms with tools**. All 1,200 requests across four benchmark cases succeeded. On a busy laptop running on battery, the median rose to 31.1 ms and 16.7 ms. [Method and measurements](#load-test)
@@ -28,7 +30,7 @@ Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 
 **Docker:** `python3 tomato/setup.py && docker compose up --build`. The first start downloads both models.
 
-**Public address.** The fixed link finds whichever of two tunnels is healthy, Cloudflare first and localhost.run second. Both end at one computer, so it must stay on.
+**Public address.** The fixed link finds whichever of two tunnels is healthy, Cloudflare first and localhost.run second. The live platform address above is a separate, permanent one. All of them end at one computer, so it must stay on.
 
 **Independent failover on the public demo.** In the outage rehearsal, select **Simulate failure of both local model servers**. The gateway sends the synthetic case to Kilo's independently hosted `kilo-auto/free` endpoint. Both local servers and the gateway can keep running while the request exercises this failure path. The gateway itself must be online. [Two-way failover receipts](docs/hosted-failover.json)
 

@@ -96,6 +96,7 @@ def test_control_plane_outage_leaves_model_traffic_alone(platform):
 
 def test_viewer_login_can_look_but_not_change(platform):
     viewer = {"Authorization": "Bearer tomato-demo-viewer"}
+    platform.monkeypatch.delenv("TOMATO_VIEWER_TOKEN", raising=False)
     assert platform.http.get("/api/teams", headers=viewer).status_code == 401  # off unless configured
     platform.monkeypatch.setenv("TOMATO_VIEWER_TOKEN", "tomato-demo-viewer")
     assert platform.http.get("/api/teams", headers=viewer).status_code == 200
