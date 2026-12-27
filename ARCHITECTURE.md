@@ -38,6 +38,22 @@ Dotted lines are asynchronous. The gateway is the only public port and forwards 
 
 The trace is put on a bounded in-memory queue and sent to a Redis stream in batches. If the queue fills, or Redis stays unreachable for a few seconds, traces are dropped and counted in `/metrics`. Requests never wait for them. Spend reports use the ledger, so lost traces cannot change them.
 
+## Data model
+
+| Table | Holds | Key |
+| --- | --- | --- |
+| `teams`, `keys` | Limits, routing policy, blocked topics and cache settings. Key hashes, expiry and revocation | `keys.team_id` → `teams` |
+| `balances` | Tokens and money used or reserved per team and month. This is the row that budget checks lock | `(team_id, period)` |
+| `ledger` | One row per provider attempt that could cost money: `pending`, `settled` or `released`, with the rates used | `request_id` → `traces.id` |
+| `traces` | One row per request, with every provider attempt, latency, tokens, cost and redaction count | `id`, `run_id` |
+| `cache` | Answer, embedding, question signature and expiry | `(scope, question)` |
+| `prompt_versions`, `active_prompts`, `promotions` | Immutable versions, the live one and the history | `(team_id, name, version)` |
+| `eval_runs`, `eval_samples`, `quality` | Jobs with leases, one graded row per cell, and the scores that routing reads | `run_id` |
+| `experiments`, `shadow_results` | A/B and shadow tests and their comparisons | one live test per kind and route |
+| `mock_orders`, `mock_refunds` | The refund agent's data | one refund per `order_id` |
+
+Money is stored as integers. Redis holds only short-lived state: rate windows, circuits, provider pauses, latencies and traces in transit.
+
 ## Decisions
 
 **Fallback stops at the first visible token.** After that, a second provider would give the caller two different answers joined together. A broken stream ends with an error event and no `[DONE]`. JSON callers have seen nothing yet, so they still fall back.

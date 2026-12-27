@@ -35,8 +35,16 @@ def is_admin(authorization):
     return hmac.compare_digest(authorization.encode(), ("Bearer " + admin_token()).encode())
 
 
-def admin(authorization: str = Header(default="")):
-    if not is_admin(authorization):
+def is_viewer(request, authorization):
+    """An optional demo login. It can read the console and run the mock refund agent, and change nothing else."""
+    token = os.environ.get("TOMATO_VIEWER_TOKEN", "")
+    if not token or not hmac.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
+        return False
+    return request.method == "GET" or request.url.path in ("/api/agent/refund", "/api/agent/reset")
+
+
+def admin(request: Request, authorization: str = Header(default="")):
+    if not is_admin(authorization) and not is_viewer(request, authorization):
         raise HTTPException(401, "Admin token required.")
 
 

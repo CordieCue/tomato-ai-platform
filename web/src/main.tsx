@@ -40,7 +40,7 @@ function Login({ enter }: { enter: () => void }) {
   }}>
     <Brand />
     <h1>Gateway console</h1>
-    <label>Admin token<input type="password" name="token" autoComplete="current-password" required value={token}
+    <label>Token<input type="password" name="token" autoComplete="current-password" required value={token}
       onChange={e => setToken(e.target.value)} /></label>
     <Notice message={error} />
     <button className="primary" disabled={busy || !token.trim()}><KeyRound size={16} />{busy ? 'Verifying…' : 'Sign in'}</button>

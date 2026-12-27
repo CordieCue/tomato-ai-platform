@@ -22,6 +22,10 @@ python scripts/up.py                 # creates .env, starts every service, resta
 
 Open http://127.0.0.1:8731 and sign in with `TOMATO_ADMIN_TOKEN` from `.env`.
 
+**Settings:** the launcher writes `.env` with random tokens. [`.env.example`](.env.example) lists every setting, and only the two tokens are required.
+
+**Logins:** the full admin token is `TOMATO_ADMIN_TOKEN` in your own `.env`. On the hosted demo, sign in with `tomato-demo-viewer`. This public login can read every console page and run the mock refund agent, and it cannot change anything else. The [playground](https://cordiecue.github.io/tomato-ai-platform/) needs no login. To allow a viewer login on your own host, set `TOMATO_VIEWER_TOKEN`.
+
 **Docker:** `python3 tomato/setup.py && docker compose up --build`. The first start downloads both models.
 
 **Public address.** The fixed link finds whichever of two tunnels is healthy, Cloudflare first and localhost.run second. Both end at one computer, so it must stay on.
@@ -80,6 +84,18 @@ curl localhost:8731/api/eval/providers      # {"providers":["llama","ollama"]}
 | Tracing | One trace per request with every provider attempt. Dashboard with p50, p95, errors and spend by team |
 | Agent | Looks up, refunds or escalates mock orders with tools |
 | Extras | Admin console, load test, shadow traffic, A/B routing, MCP server, Hindi and Hinglish PII including spoken digits, judge outage rehearsal with downloadable receipts |
+
+### Feature status
+
+| Status | Features |
+| --- | --- |
+| Working and tested | Everything in the table above |
+| Partly done | Blocked topics can miss indirect wording. Name redaction covers only introductions. The Docker Compose stack is built and started in CI, but not with its model containers |
+| Not built | Image inputs, embeddings and other OpenAI endpoints, more than one host, user accounts and roles |
+
+### AI usage
+
+AI coding assistants wrote much of the code, tests and documentation in this repository, working from the author's instructions. The models inside the product are Qwen3 1.7B, Qwen2.5 1.5B and Kilo's free pool. A MiniLM encoder does the semantic matching. No model grades the evals or approves a refund.
 
 **MCP:** connect a client to `http://127.0.0.1:8731/mcp` with the admin token as the bearer token, or run `python -m tomato.mcp_server` for stdio. Then ask "which team spent the most yesterday?".
 
@@ -161,7 +177,7 @@ A rehearsal receipt contains provider attempts, redaction count, status, latency
 
 **What breaks first at 10x traffic?** The gateway's Python process, at about 150 requests/s per worker. Adding workers moves the limit to SQLite, which allows one writer at a time while each request reserves and settles budget. Cache hits, which skip the ledger, stay at 22 ms. The next step is to hold budget balances in Redis or Postgres.
 
-[Architecture and trade-offs](docs/ARCHITECTURE.md)
+[Architecture and trade-offs](ARCHITECTURE.md)
 
 ## Limits
 

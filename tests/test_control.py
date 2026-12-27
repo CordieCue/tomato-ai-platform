@@ -92,3 +92,15 @@ def test_control_plane_outage_leaves_model_traffic_alone(platform):
     platform.monkeypatch.setattr(settings, "CONTROL_URL", "http://127.0.0.1:1")
     assert platform.admin("GET", "/api/teams").status_code == 503
     assert platform.chat(key).status_code == 200
+
+
+def test_viewer_login_can_look_but_not_change(platform):
+    viewer = {"Authorization": "Bearer tomato-demo-viewer"}
+    assert platform.http.get("/api/teams", headers=viewer).status_code == 401  # off unless configured
+    platform.monkeypatch.setenv("TOMATO_VIEWER_TOKEN", "tomato-demo-viewer")
+    assert platform.http.get("/api/teams", headers=viewer).status_code == 200
+    assert platform.http.post("/api/teams", headers=viewer, json={"name": "x"}).status_code == 401
+    assert platform.http.post("/api/experiments", headers=viewer, json={}).status_code == 401
+    assert platform.http.post("/mcp", headers=viewer, json={}).status_code == 401
+    platform.monkeypatch.setenv("TOMATO_VIEWER_TOKEN", "")
+    assert platform.http.get("/api/teams", headers={"Authorization": "Bearer"}).status_code == 401

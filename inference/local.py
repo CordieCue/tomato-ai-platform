@@ -78,7 +78,7 @@ def install():
 def serve_llama():
     os.execl(
         LLAMA, "llama-server", "--model", str(QWEN3), "--alias", "qwen3-1.7b",
-        "--host", "127.0.0.1", "--port", "11435", "--threads", "4",
+        "--host", "127.0.0.1", "--port", "11435", "--threads", os.getenv("TOMATO_MODEL_THREADS", "4"),
         "--cors-origins", "localhost",
         "--parallel", "2", "--ctx-size", "16384", "--jinja", "--reasoning", "off",
         "--chat-template-kwargs", '{"enable_thinking":false}', "--no-ui", "--no-slots",
